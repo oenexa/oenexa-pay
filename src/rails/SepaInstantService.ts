@@ -1,0 +1,124 @@
+import crypto from 'node:crypto';
+import { Iso20022MessageService, type BankStatementReport } from '../service/Iso20022MessageService.js';
+import { isValidIban } from '../validation/paymentValidator.js';
+
+export interface SepaDepositInstructions {
+  creditorName: string;
+  creditorIban: string;
+  creditorBic: string;
+  reference: string;
+  currency: 'EUR';
+  expectedAmountMinor: bigint;
+}
+
+export interface InboundSepaTransfer {
+  providerEventId: string;
+  reference: string;
+  amountMinor: bigint;
+  currency: string;
+  debtorName: string;
+  debtorIban: string;
+  debtorBic: string;
+}
+
+export interface SepaReconciliationDecision {
+  matched: boolean;
+  reason?: string;
+  returnPain001Xml?: string;
+}
+
+export class SepaInstantService {
+  private readonly iso20022 = new Iso20022MessageService();
+  private readonly creditorName: string;
+  private readonly creditorIban: string;
+  private readonly creditorBic: string;
+
+  constructor(config?: { creditorName?: string; creditorIban?: string; creditorBic?: string }) {
+    this.creditorName = config?.creditorName ?? process.env.SEPA_CREDITOR_NAME ?? 'OENEXA CLEARING INSTITUTION';
+    this.creditorIban = (config?.creditorIban ?? process.env.SEPA_CREDITOR_IBAN ?? 'DE89370400440532013000')
+      .replace(/\s+/g, '')
+      .toUpperCase();
+    this.creditorBic = (config?.creditorBic ?? process.env.SEPA_CREDITOR_BIC ?? 'COBADEFFXXX').trim().toUpperCase();
+  }
+
+  /**
+   * Generates a unique, checksummed SEPA remittance reference: ONX-<8HEX>-<4CRC>.
+   */
+  public generateReference(orderId: string): string {
+    const shortId = orderId.replace(/[^a-zA-Z0-9]/g, '').slice(0, 8).toUpperCase().padEnd(8, '0');
+    const crc = crypto.createHash('sha256').update(`ONX-SEPA:${shortId}`).digest('hex').slice(0, 4).toUpperCase();
+    return `ONX-${shortId}-${crc}`;
+  }
+
+  public verifyReferenceChecksum(reference: string): boolean {
+    const match = /^ONX-([A-Z0-9]{8})-([A-F0-9]{4})$/.exec(reference.trim().toUpperCase());
+    if (!match) return false;
+    const expectedCrc = crypto
+      .createHash('sha256')
+      .update(`ONX-SEPA:${match[1]}`)
+      .digest('hex')
+      .slice(0, 4)
+      .toUpperCase();
+    return match[2] === expectedCrc;
+  }
+
+  public buildDepositInstructions(orderId: string, expectedAmountMinor: bigint): SepaDepositInstructions {
+    return {
+      creditorName: this.creditorName,
+      creditorIban: this.creditorIban,
+      creditorBic: this.creditorBic,
+      reference: this.generateReference(orderId),
+      currency: 'EUR',
+      expectedAmountMinor,
+    };
+  }
+
+  /**
+   * Fail-closed inbound SEPA verification: requires exact reference, EUR currency,
+   * valid Mod-97 debtor IBAN, and exact minor-unit amount parity.
+   */
+  public verifyInboundTransfer(
+    inbound: InboundSepaTransfer,
+    expectedReference: string,
+    expectedAmountMinor: bigint
+  ): SepaReconciliationDecision {
+    if (!isValidIban(inbound.debtorIban)) {
+      return { matched: false, reason: 'Invalid debtor IBAN checksum (Mod-97 failed).' };
+    }
+
+    if (inbound.currency.toUpperCase() !== 'EUR') {
+      return { matched: false, reason: `Unsupported SEPA Instant currency '${inbound.currency}'; EUR required.` };
+    }
+
+    if (inbound.reference.trim().toUpperCase() !== expectedReference.trim().toUpperCase()) {
+      return { matched: false, reason: 'SEPA payment reference mismatch.' };
+    }
+
+    if (inbound.amountMinor !== expectedAmountMinor) {
+      const returnXml = this.iso20022.generatePain001({
+        endToEndId: `RET-${inbound.providerEventId.slice(0, 24)}`,
+        debtorName: this.creditorName,
+        debtorIban: this.creditorIban,
+        debtorBic: this.creditorBic,
+        creditorName: inbound.debtorName,
+        creditorIban: inbound.debtorIban,
+        creditorBic: inbound.debtorBic,
+        amount: Number(inbound.amountMinor) / 100,
+        currency: 'EUR',
+        remittanceInfo: `AUTO-RETURN AMOUNT MISMATCH ${inbound.reference}`,
+      });
+
+      return {
+        matched: false,
+        reason: `Amount mismatch: received ${inbound.amountMinor} minor units, expected ${expectedAmountMinor}.`,
+        returnPain001Xml: returnXml,
+      };
+    }
+
+    return { matched: true };
+  }
+
+  public reconcileBankStatement(camt053Xml: string): BankStatementReport {
+    return this.iso20022.parseCamt053(camt053Xml);
+  }
+}

@@ -1,6 +1,14 @@
 import http from 'node:http';
 import { PaymentService } from './service/PaymentService.js';
 import { MerchantSettlementLedgerBridge } from './service/MerchantSettlementLedgerBridge.js';
+import { FiatCurrencyRegistry } from './registry/FiatCurrencyRegistry.js';
+import {
+  IdempotencyConflictError,
+  PaymentValidationError,
+  validateSettlePaymentInput,
+} from './validation/paymentValidator.js';
+import { StripeWebhookVerificationError } from './adapters/StripeCardAdapter.js';
+import { ComplianceBlockedError, ComplianceUnavailableError } from './compliance/ComplianceGate.js';
 
 export * from './domain/types.js';
 export * from './domain/events.js';
@@ -8,6 +16,13 @@ export * from './service/PaymentService.js';
 export * from './service/MerchantSettlementLedgerBridge.js';
 export * from './service/Iso20022MessageService.js';
 export * from './registry/FiatCurrencyRegistry.js';
+export * from './validation/paymentValidator.js';
+export * from './ledger/DoubleEntryLedger.js';
+export * from './adapters/StripeCardAdapter.js';
+export * from './compliance/ComplianceGate.js';
+export * from './rails/SepaInstantService.js';
+export * from './treasury/TreasuryDeliveryWorker.js';
+export * from './service/OnRampService.js';
 
 export const pay = new PaymentService();
 export const settlementBridge = new MerchantSettlementLedgerBridge();
@@ -59,11 +74,12 @@ export const server = http.createServer(async (req, res) => {
     }
 
     if (url.startsWith('/api/pay/intent/') && method === 'GET') {
-      const intentId = url.replace('/api/pay/intent/', '').trim();
+      const rawIntentId = decodeURIComponent(url.replace('/api/pay/intent/', '').trim());
+      const { intentId } = validateSettlePaymentInput({ intentId: rawIntentId });
       const intent = pay.getIntent(intentId);
       if (!intent) {
         res.writeHead(404);
-        return res.end(JSON.stringify({ success: false, error: `Payment intent '${intentId}' not found` }));
+        return res.end(JSON.stringify({ success: false, code: 'NOT_FOUND', error: `Payment intent '${intentId}' not found` }));
       }
       res.writeHead(200);
       return res.end(JSON.stringify({ success: true, data: intent }));
@@ -71,25 +87,26 @@ export const server = http.createServer(async (req, res) => {
 
     if (url === '/api/pay/intent' && method === 'POST') {
       const body = await parseJsonBody(req);
-      const { merchantId, amount, currency, rail, idempotencyKey, metadata } = body;
-      if (!merchantId || !amount || !currency || !rail || !idempotencyKey) {
-        res.writeHead(400);
-        return res.end(JSON.stringify({ success: false, error: 'Missing required fields for payment intent' }));
-      }
+      const headerIdempotencyKey =
+        typeof req.headers['idempotency-key'] === 'string'
+          ? req.headers['idempotency-key']
+          : undefined;
+      const payload =
+        typeof body === 'object' && body !== null && !Array.isArray(body)
+          ? {
+              ...body,
+              idempotencyKey: body.idempotencyKey ?? headerIdempotencyKey,
+            }
+          : body;
 
-      const result = pay.createIntent({ merchantId, amount, currency, rail, idempotencyKey, metadata });
+      const result = pay.createIntent(payload);
       res.writeHead(201);
       return res.end(JSON.stringify({ success: true, data: result.intent, eventId: result.event.id }));
     }
 
     if (url === '/api/pay/settle' && method === 'POST') {
       const body = await parseJsonBody(req);
-      const { intentId } = body;
-      if (!intentId) {
-        res.writeHead(400);
-        return res.end(JSON.stringify({ success: false, error: 'Missing intentId for settlement' }));
-      }
-
+      const { intentId } = validateSettlePaymentInput(body);
       const result = pay.settlePayment(intentId);
       res.writeHead(200);
       return res.end(JSON.stringify({ success: true, data: result.settlement, eventId: result.event.id }));
@@ -97,21 +114,59 @@ export const server = http.createServer(async (req, res) => {
 
     if (url === '/api/pay/refund' && method === 'POST') {
       const body = await parseJsonBody(req);
-      const { intentId, amount, reason } = body;
-      if (!intentId) {
-        res.writeHead(400);
-        return res.end(JSON.stringify({ success: false, error: 'Missing intentId for refund' }));
-      }
+      const payload =
+        typeof body === 'object' && body !== null && !Array.isArray(body)
+          ? {
+              ...body,
+              reason: body.reason ?? 'Merchant refund',
+            }
+          : body;
 
-      const result = pay.refundPayment({ intentId, amount, reason: reason || 'Merchant refund' });
+      const result = pay.refundPayment(payload);
       res.writeHead(200);
       return res.end(JSON.stringify({ success: true, data: result.refund, eventId: result.event.id }));
     }
 
     res.writeHead(404);
-    return res.end(JSON.stringify({ success: false, error: 'Endpoint Not Found' }));
+    return res.end(JSON.stringify({ success: false, code: 'NOT_FOUND', error: 'Endpoint Not Found' }));
   } catch (err: any) {
-    res.writeHead(400);
+    if (err instanceof PaymentValidationError) {
+      res.writeHead(err.statusCode);
+      return res.end(
+        JSON.stringify({
+          success: false,
+          code: err.code,
+          error: err.message,
+          issues: err.issues,
+        })
+      );
+    }
+    if (err instanceof IdempotencyConflictError) {
+      res.writeHead(err.statusCode);
+      return res.end(
+        JSON.stringify({
+          success: false,
+          code: err.code,
+          error: err.message,
+        })
+      );
+    }
+    if (
+      err instanceof StripeWebhookVerificationError ||
+      err instanceof ComplianceBlockedError ||
+      err instanceof ComplianceUnavailableError
+    ) {
+      res.writeHead(err.statusCode);
+      return res.end(
+        JSON.stringify({
+          success: false,
+          code: err.code,
+          error: err.message,
+        })
+      );
+    }
+    const status = typeof err?.message === 'string' && /not found/i.test(err.message) ? 404 : 400;
+    res.writeHead(status);
     return res.end(JSON.stringify({ success: false, error: err.message || 'Payment processing error' }));
   }
 });
