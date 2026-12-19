@@ -10,6 +10,8 @@ export interface PaymentIntent {
   rail: PaymentRail;
   status: PaymentStatus;
   idempotencyKey: string;
+  payoutAddress?: string;
+  sepaIban?: string;
   metadata?: Record<string, string>;
   createdAt: string;
   settledAt?: string;

@@ -12,6 +12,14 @@ import type {
   RefundRecord,
   SettlementRecord,
 } from '../domain/types.js';
+import {
+  IdempotencyConflictError,
+  validateCreateIntentInput,
+  validateRefundPaymentInput,
+  validateSettlePaymentInput,
+  type CreateIntentInput,
+  type RefundPaymentInput,
+} from '../validation/paymentValidator.js';
 
 export class PaymentService {
   private intents = new Map<string, PaymentIntent>();
@@ -23,26 +31,28 @@ export class PaymentService {
   private outbox: CloudEvent<any>[] = [];
 
   /**
-   * Creates a payment intent with strict idempotency verification
+   * Creates a payment intent with strict schema validation and idempotency verification
    */
-  public createIntent(params: {
-    merchantId: string;
-    amount: string;
-    currency: string;
-    rail: PaymentRail;
-    idempotencyKey: string;
-    metadata?: Record<string, string>;
-  }): { intent: PaymentIntent; event: CloudEvent<any> } {
-    const parsedAmount = parseFloat(params.amount);
-    if (isNaN(parsedAmount) || parsedAmount <= 0) {
-      throw new Error('Payment intent amount must be a positive number.');
-    }
+  public createIntent(params: CreateIntentInput): { intent: PaymentIntent; event: CloudEvent<any> } {
+    const validated = validateCreateIntentInput(params);
 
-    // Check idempotency cache
-    const existingId = this.idempotencyIndex.get(params.idempotencyKey);
+    // Check idempotency cache & enforce payload fingerprint parity (fail-closed 409 on mismatch)
+    const existingId = this.idempotencyIndex.get(validated.idempotencyKey);
     if (existingId) {
       const existing = this.intents.get(existingId);
       if (existing) {
+        const mismatchFields: string[] = [];
+        if (existing.merchantId !== validated.merchantId) mismatchFields.push('merchantId');
+        if (existing.amount !== validated.amount) mismatchFields.push('amount');
+        if (existing.currency !== validated.currency) mismatchFields.push('currency');
+        if (existing.rail !== validated.rail) mismatchFields.push('rail');
+        if ((existing.payoutAddress ?? '') !== (validated.payoutAddress ?? '')) mismatchFields.push('payoutAddress');
+        if ((existing.sepaIban ?? '') !== (validated.sepaIban ?? '')) mismatchFields.push('sepaIban');
+
+        if (mismatchFields.length > 0) {
+          throw new IdempotencyConflictError(validated.idempotencyKey, mismatchFields);
+        }
+
         return {
           intent: existing,
           event: this.outbox.find((e) => e.data.intentId === existing.id)!,
@@ -53,18 +63,20 @@ export class PaymentService {
     const intentId = `pi_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
     const intent: PaymentIntent = {
       id: intentId,
-      merchantId: params.merchantId,
-      amount: parsedAmount.toFixed(4),
-      currency: params.currency.toUpperCase(),
-      rail: params.rail,
+      merchantId: validated.merchantId,
+      amount: validated.amount,
+      currency: validated.currency,
+      rail: validated.rail,
       status: 'PENDING',
-      idempotencyKey: params.idempotencyKey,
-      metadata: params.metadata,
+      idempotencyKey: validated.idempotencyKey,
+      ...(validated.payoutAddress ? { payoutAddress: validated.payoutAddress } : {}),
+      ...(validated.sepaIban ? { sepaIban: validated.sepaIban } : {}),
+      metadata: validated.metadata,
       createdAt: new Date().toISOString(),
     };
 
     this.intents.set(intent.id, intent);
-    this.idempotencyIndex.set(params.idempotencyKey, intent.id);
+    this.idempotencyIndex.set(validated.idempotencyKey, intent.id);
 
     const event = createCloudEvent({
       type: EventTypes.PAYMENT_INTENT_CREATED,
@@ -87,17 +99,18 @@ export class PaymentService {
    * Settles a payment intent across its designated settlement rail
    */
   public settlePayment(intentId: string): { settlement: SettlementRecord; event: CloudEvent<any> } {
-    const intent = this.intents.get(intentId);
+    const { intentId: validatedIntentId } = validateSettlePaymentInput({ intentId });
+    const intent = this.intents.get(validatedIntentId);
     if (!intent) {
-      throw new Error(`Payment intent '${intentId}' not found.`);
+      throw new Error(`Payment intent '${validatedIntentId}' not found.`);
     }
 
     if (intent.status === 'SETTLED') {
-      throw new Error(`Payment intent '${intentId}' is already settled.`);
+      throw new Error(`Payment intent '${validatedIntentId}' is already settled.`);
     }
 
     if (intent.status === 'REFUNDED') {
-      throw new Error(`Payment intent '${intentId}' cannot be settled because it has been refunded.`);
+      throw new Error(`Payment intent '${validatedIntentId}' cannot be settled because it has been refunded.`);
     }
 
     intent.status = 'SETTLED';
@@ -152,14 +165,11 @@ export class PaymentService {
   /**
    * Processes a full or partial refund for a settled payment intent
    */
-  public refundPayment(params: {
-    intentId: string;
-    amount?: string;
-    reason: string;
-  }): { refund: RefundRecord; event: CloudEvent<any> } {
-    const intent = this.intents.get(params.intentId);
+  public refundPayment(params: RefundPaymentInput): { refund: RefundRecord; event: CloudEvent<any> } {
+    const validated = validateRefundPaymentInput(params);
+    const intent = this.intents.get(validated.intentId);
     if (!intent) {
-      throw new Error(`Payment intent '${params.intentId}' not found.`);
+      throw new Error(`Payment intent '${validated.intentId}' not found.`);
     }
 
     if (intent.status === 'REFUNDED') {
@@ -167,12 +177,12 @@ export class PaymentService {
     }
 
     if (intent.status !== 'SETTLED' && intent.status !== 'PARTIALLY_REFUNDED') {
-      throw new Error(`Payment intent '${params.intentId}' must be settled before refunding. Current status: ${intent.status}`);
+      throw new Error(`Payment intent '${validated.intentId}' must be settled before refunding. Current status: ${intent.status}`);
     }
 
     const currentRefunded = parseFloat(intent.refundedAmount || '0.0000');
     const totalGross = parseFloat(intent.amount);
-    const refundAmt = params.amount ? parseFloat(params.amount) : totalGross - currentRefunded;
+    const refundAmt = validated.amount ? parseFloat(validated.amount) : totalGross - currentRefunded;
 
     if (isNaN(refundAmt) || refundAmt <= 0) {
       throw new Error('Refund amount must be a positive number.');
@@ -198,7 +208,7 @@ export class PaymentService {
       merchantId: intent.merchantId,
       amount: refundAmt.toFixed(4),
       currency: intent.currency,
-      reason: params.reason || 'Customer requested return',
+      reason: validated.reason,
       rail: intent.rail,
       txReference: txRef,
       refundedAt: intent.refundedAt,
