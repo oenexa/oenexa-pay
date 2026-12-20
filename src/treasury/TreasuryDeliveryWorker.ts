@@ -104,23 +104,50 @@ export class TreasuryDeliveryWorker {
   private readonly rpc: OnxNodeRpcAdapter;
   private readonly explorerBaseUrl: string;
   private readonly deliveriesByOrder = new Map<string, TreasuryDeliveryResult>();
+  private readonly receiptPollAttempts: number;
+  private readonly receiptPollIntervalMs: number;
   private autoDeliveryEnabled: boolean;
+  private nonceQueue: Promise<void> = Promise.resolve();
 
   constructor(params: {
     signer: TreasurySigner;
     rpc: OnxNodeRpcAdapter;
     explorerBaseUrl?: string;
     autoDeliveryEnabled?: boolean;
+    receiptPollAttempts?: number;
+    receiptPollIntervalMs?: number;
   }) {
     this.signer = params.signer;
     this.rpc = params.rpc;
     this.explorerBaseUrl = (params.explorerBaseUrl ?? 'https://oenexa.com').replace(/\/+$/, '');
     this.autoDeliveryEnabled =
       params.autoDeliveryEnabled ?? process.env.TREASURY_AUTODELIVERY_ENABLED !== 'false';
+    this.receiptPollAttempts = Math.max(1, params.receiptPollAttempts ?? 5);
+    this.receiptPollIntervalMs = Math.max(0, params.receiptPollIntervalMs ?? 250);
   }
 
   public setAutoDeliveryEnabled(enabled: boolean): void {
     this.autoDeliveryEnabled = enabled;
+  }
+
+  private withNonceLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.nonceQueue.then(fn, fn);
+    this.nonceQueue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private async pollReceipt(txHash: string): Promise<{ status: string; blockNumber: number } | null> {
+    for (let attempt = 0; attempt < this.receiptPollAttempts; attempt++) {
+      const receipt = await this.rpc.getTransactionReceipt(txHash);
+      if (receipt) return receipt;
+      if (attempt < this.receiptPollAttempts - 1 && this.receiptPollIntervalMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, this.receiptPollIntervalMs));
+      }
+    }
+    return null;
   }
 
   public async deliverOnxc(req: TreasuryDeliveryRequest): Promise<TreasuryDeliveryResult> {
@@ -138,23 +165,27 @@ export class TreasuryDeliveryWorker {
       throw new Error('Treasury delivery amount must be > 0 nano-ONXC.');
     }
 
-    const treasuryAddress = this.signer.getTreasuryAddress();
-    const balance = await this.rpc.getBalanceNano(treasuryAddress);
-    if (balance < req.amountNanoOnxc) {
-      throw new Error(
-        `INSUFFICIENT_TREASURY_BALANCE: hot treasury has ${balance.toString()} nano-ONXC, required ${req.amountNanoOnxc.toString()}.`
-      );
-    }
+    // Serialize nonce read + sign + broadcast to prevent concurrent nonce collisions
+    const txHash = await this.withNonceLock(async () => {
+      const treasuryAddress = this.signer.getTreasuryAddress();
+      const balance = await this.rpc.getBalanceNano(treasuryAddress);
+      if (balance < req.amountNanoOnxc) {
+        throw new Error(
+          `INSUFFICIENT_TREASURY_BALANCE: hot treasury has ${balance.toString()} nano-ONXC, required ${req.amountNanoOnxc.toString()}.`
+        );
+      }
 
-    const nonce = await this.rpc.getTransactionCount(treasuryAddress);
-    const rawTxHex = await this.signer.signTransfer({
-      to: req.destinationAddress,
-      amountNanoOnxc: req.amountNanoOnxc,
-      nonce,
+      const nonce = await this.rpc.getTransactionCount(treasuryAddress);
+      const rawTxHex = await this.signer.signTransfer({
+        to: req.destinationAddress,
+        amountNanoOnxc: req.amountNanoOnxc,
+        nonce,
+      });
+
+      return this.rpc.sendRawTransaction(rawTxHex);
     });
 
-    const txHash = await this.rpc.sendRawTransaction(rawTxHex);
-    const receipt = await this.rpc.getTransactionReceipt(txHash);
+    const receipt = await this.pollReceipt(txHash);
     if (!receipt || (receipt.status !== '0x1' && receipt.status !== '1' && receipt.status !== 'SUCCESS')) {
       throw new Error(`ONXC treasury transaction '${txHash}' was not confirmed as successful.`);
     }

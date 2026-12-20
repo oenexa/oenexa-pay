@@ -24,6 +24,7 @@ export interface OnRampPersistencePort {
   saveTreasuryDelivery(delivery: TreasuryDeliveryResult): Promise<void>;
   saveOutboxEvent(event: CloudEvent<Record<string, unknown>>): Promise<void>;
   getLedgerBalanceByAccount(accountCode: string, asset: string): Promise<bigint>;
+  getUserSpentMinor(userId: string): Promise<{ dailyMinor: bigint; monthlyMinor: bigint }>;
   close(): Promise<void>;
 }
 
@@ -269,6 +270,22 @@ export class PostgresOnRampRepository implements OnRampPersistencePort {
       [accountCode, asset.toUpperCase()]
     );
     return BigInt(String(res.rows[0]?.net_balance ?? '0'));
+  }
+
+  public async getUserSpentMinor(userId: string): Promise<{ dailyMinor: bigint; monthlyMinor: bigint }> {
+    const res = await this.pool.query(
+      `SELECT
+         COALESCE(SUM(CASE WHEN created_at >= NOW() - INTERVAL '1 day'  THEN fiat_amount_minor ELSE 0 END), 0) AS daily_minor,
+         COALESCE(SUM(CASE WHEN created_at >= NOW() - INTERVAL '30 days' THEN fiat_amount_minor ELSE 0 END), 0) AS monthly_minor
+       FROM onramp_orders
+       WHERE user_id = $1
+         AND status NOT IN ('FAILED', 'REFUNDED')`,
+      [userId]
+    );
+    return {
+      dailyMinor: BigInt(String(res.rows[0]?.daily_minor ?? '0')),
+      monthlyMinor: BigInt(String(res.rows[0]?.monthly_minor ?? '0')),
+    };
   }
 
   public async close(): Promise<void> {

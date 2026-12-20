@@ -19,14 +19,18 @@ import {
 } from './compliance/ComplianceGate.js';
 import { HttpKycProfileProvider } from './compliance/HttpKycProfileProvider.js';
 import { DoubleEntryLedger, LedgerAccounts } from './ledger/DoubleEntryLedger.js';
-import { SepaInstantService } from './rails/SepaInstantService.js';
+import {
+  SepaInstantService,
+  SepaWebhookVerificationError,
+  verifySepaWebhookSignature,
+} from './rails/SepaInstantService.js';
 import {
   HttpOnxNodeRpcAdapter,
   TreasuryDeliveryWorker,
   type TreasurySigner,
 } from './treasury/TreasuryDeliveryWorker.js';
 import { HttpVaultTreasurySigner } from './treasury/HttpVaultTreasurySigner.js';
-import { OnRampService } from './service/OnRampService.js';
+import { OnRampService, RailDisabledError } from './service/OnRampService.js';
 import { PostgresOnRampRepository } from './db/PostgresOnRampRepository.js';
 
 export * from './db/PostgresOnRampRepository.js';
@@ -115,6 +119,35 @@ export const onRamp = new OnRampService({
 
 const PORT = Number(process.env.PORT) || 8086;
 
+// Sliding-window write rate limiter (60 write requests / 60s per client IP)
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX_WRITES = Number(process.env.PAY_RATE_LIMIT_MAX || 60);
+const writeBuckets = new Map<string, number[]>();
+
+const metricsCounters = {
+  requestsTotal: 0,
+  validationErrorsTotal: 0,
+  webhooksTotal: 0,
+  rateLimitedTotal: 0,
+};
+
+function checkWriteRateLimit(req: http.IncomingMessage): boolean {
+  if (process.env.NODE_ENV === 'test') return true;
+  const ip =
+    (typeof req.headers['x-forwarded-for'] === 'string'
+      ? req.headers['x-forwarded-for'].split(',')[0].trim()
+      : req.socket.remoteAddress) || 'unknown';
+  const now = Date.now();
+  const timestamps = (writeBuckets.get(ip) ?? []).filter((t) => now - t < RATE_LIMIT_WINDOW_MS);
+  if (timestamps.length >= RATE_LIMIT_MAX_WRITES) {
+    writeBuckets.set(ip, timestamps);
+    return false;
+  }
+  timestamps.push(now);
+  writeBuckets.set(ip, timestamps);
+  return true;
+}
+
 function serializeBigIntJson(value: unknown): string {
   return JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
 }
@@ -149,8 +182,53 @@ export const server = http.createServer(async (req, res) => {
 
   const url = req.url || '';
   const method = req.method || 'GET';
+  metricsCounters.requestsTotal += 1;
 
   try {
+    if (url === '/metrics' && method === 'GET') {
+      res.setHeader('Content-Type', 'text/plain; version=0.0.4; charset=utf-8');
+      res.writeHead(200);
+      return res.end(
+        [
+          '# HELP oenexa_pay_up Service liveness indicator',
+          '# TYPE oenexa_pay_up gauge',
+          'oenexa_pay_up 1',
+          '# HELP oenexa_pay_requests_total Total HTTP requests handled',
+          '# TYPE oenexa_pay_requests_total counter',
+          `oenexa_pay_requests_total ${metricsCounters.requestsTotal}`,
+          '# HELP oenexa_pay_validation_errors_total Total validation errors rejected',
+          '# TYPE oenexa_pay_validation_errors_total counter',
+          `oenexa_pay_validation_errors_total ${metricsCounters.validationErrorsTotal}`,
+          '# HELP oenexa_pay_webhooks_total Total provider webhooks processed',
+          '# TYPE oenexa_pay_webhooks_total counter',
+          `oenexa_pay_webhooks_total ${metricsCounters.webhooksTotal}`,
+          '# HELP oenexa_pay_rate_limited_total Total write requests rate-limited',
+          '# TYPE oenexa_pay_rate_limited_total counter',
+          `oenexa_pay_rate_limited_total ${metricsCounters.rateLimitedTotal}`,
+          '# HELP oenexa_pay_ledger_journals_total Total in-process double-entry journals posted',
+          '# TYPE oenexa_pay_ledger_journals_total gauge',
+          `oenexa_pay_ledger_journals_total ${onRampLedger.getJournalCount()}`,
+          '',
+        ].join('\n')
+      );
+    }
+
+    if (
+      method === 'POST' &&
+      (url === '/api/v1/onramp/orders' || url === '/api/pay/intent') &&
+      !checkWriteRateLimit(req)
+    ) {
+      metricsCounters.rateLimitedTotal += 1;
+      res.setHeader('Retry-After', '60');
+      res.writeHead(429);
+      return res.end(
+        JSON.stringify({
+          success: false,
+          code: 'RATE_LIMIT_EXCEEDED',
+          error: 'Too many payment requests; please retry shortly.',
+        })
+      );
+    }
     if (url === '/health' && method === 'GET') {
       const dbHealthy = onRampPersistence ? await onRampPersistence.isConnected() : null;
       res.writeHead(200);
@@ -247,7 +325,21 @@ export const server = http.createServer(async (req, res) => {
       return res.end(serializeBigIntJson({ success: true, data: order }));
     }
 
+    if (url === '/api/v1/onramp/reconciliation/camt053' && method === 'POST') {
+      const rawXml = await readRawBody(req);
+      if (!rawXml.trim().startsWith('<')) {
+        res.writeHead(400);
+        return res.end(
+          JSON.stringify({ success: false, code: 'VALIDATION_ERROR', error: 'Expected ISO 20022 camt.053 XML payload.' })
+        );
+      }
+      const report = await onRamp.reconcileCamt053Statement(rawXml);
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, data: report }));
+    }
+
     if (url === '/api/v1/webhooks/stripe' && method === 'POST') {
+      metricsCounters.webhooksTotal += 1;
       const rawBody = await readRawBody(req);
       const sig = typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : undefined;
       const result = await onRamp.handleStripeWebhook(rawBody, sig);
@@ -256,7 +348,11 @@ export const server = http.createServer(async (req, res) => {
     }
 
     if (url === '/api/v1/webhooks/sepa' && method === 'POST') {
-      const body = await parseJsonBody(req);
+      metricsCounters.webhooksTotal += 1;
+      const rawBody = await readRawBody(req);
+      const sig = typeof req.headers['x-sepa-signature'] === 'string' ? req.headers['x-sepa-signature'] : undefined;
+      verifySepaWebhookSignature(rawBody, sig, process.env.SEPA_WEBHOOK_SECRET ?? '');
+      const body = rawBody.trim() ? JSON.parse(rawBody) : {};
       if (typeof body !== 'object' || body === null || !body.providerEventId || !body.reference) {
         res.writeHead(400);
         return res.end(JSON.stringify({ success: false, code: 'VALIDATION_ERROR', error: 'Invalid SEPA webhook payload' }));
@@ -338,6 +434,7 @@ export const server = http.createServer(async (req, res) => {
     return res.end(JSON.stringify({ success: false, code: 'NOT_FOUND', error: 'Endpoint Not Found' }));
   } catch (err: any) {
     if (err instanceof PaymentValidationError) {
+      metricsCounters.validationErrorsTotal += 1;
       res.writeHead(err.statusCode);
       return res.end(
         JSON.stringify({
@@ -360,8 +457,10 @@ export const server = http.createServer(async (req, res) => {
     }
     if (
       err instanceof StripeWebhookVerificationError ||
+      err instanceof SepaWebhookVerificationError ||
       err instanceof ComplianceBlockedError ||
-      err instanceof ComplianceUnavailableError
+      err instanceof ComplianceUnavailableError ||
+      err instanceof RailDisabledError
     ) {
       res.writeHead(err.statusCode);
       return res.end(

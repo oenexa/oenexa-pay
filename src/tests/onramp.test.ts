@@ -15,7 +15,12 @@ import {
   type KycProfileProvider,
   type UserComplianceProfile,
 } from '../compliance/ComplianceGate.js';
-import { SepaInstantService } from '../rails/SepaInstantService.js';
+import {
+  SepaInstantService,
+  SepaWebhookVerificationError,
+  buildSepaSignatureHeader,
+  verifySepaWebhookSignature,
+} from '../rails/SepaInstantService.js';
 import {
   TreasuryDeliveryWorker,
   type OnxNodeRpcAdapter,
@@ -368,6 +373,7 @@ describe('OENEXA ONXC Fiat On-Ramp (Card + SEPA + Ledger + KYC + Treasury)', () 
         dbOutbox.push(e.type);
       },
       getLedgerBalanceByAccount: async () => 0n,
+      getUserSpentMinor: async () => ({ dailyMinor: 0n, monthlyMinor: 0n }),
       close: async () => undefined,
     };
 
@@ -439,5 +445,58 @@ describe('OENEXA ONXC Fiat On-Ramp (Card + SEPA + Ledger + KYC + Treasury)', () 
     expect(dbJournals).toHaveLength(2);
     expect(dbDeliveries).toEqual([created.id]);
     expect(dbOutbox.length).toBeGreaterThanOrEqual(4);
+  });
+
+  it('verifies SEPA HMAC signatures, failed Stripe PI transitions, camt.053 reconciliation, and concurrent nonce serialization', async () => {
+    const sepaSecret = 'sepa_whsec_test_32bytes_secret';
+    const rawSepa = JSON.stringify({ providerEventId: 'sepa_1', reference: 'ONX-12345678-ABCD' });
+    const goodSig = buildSepaSignatureHeader(rawSepa, sepaSecret);
+    expect(() => verifySepaWebhookSignature(rawSepa, goodSig, sepaSecret)).not.toThrow();
+    expect(() => verifySepaWebhookSignature(rawSepa, '0'.repeat(64), sepaSecret)).toThrow(
+      SepaWebhookVerificationError
+    );
+    expect(() => verifySepaWebhookSignature(rawSepa, goodSig, '')).toThrow(SepaWebhookVerificationError);
+
+    const { service, treasuryWorker } = createTestHarness();
+    const order = await service.createOrder({
+      userId: 'usr_verified_1',
+      rail: 'CARD',
+      fiatAmount: '25.00',
+      fiatCurrency: 'EUR',
+      destinationAddress: BUYER_ADDR,
+      idempotencyKey: 'failed_pi_test_001',
+    });
+
+    const failBody = JSON.stringify({
+      id: 'evt_fail_001',
+      type: 'payment_intent.payment_failed',
+      data: { object: { id: order.providerRef } },
+    });
+    const failRes = await service.handleStripeWebhook(
+      failBody,
+      buildStripeSignatureHeader(failBody, WEBHOOK_SECRET)
+    );
+    expect(failRes.order?.status).toBe('FAILED');
+
+    // Concurrent treasury deliveries serialize nonces cleanly without collision
+    const [d1, d2] = await Promise.all([
+      treasuryWorker.deliverOnxc({
+        orderId: 'ord_conc_1',
+        destinationAddress: BUYER_ADDR,
+        amountNanoOnxc: 1_000_000_000n,
+      }),
+      treasuryWorker.deliverOnxc({
+        orderId: 'ord_conc_2',
+        destinationAddress: BUYER_ADDR,
+        amountNanoOnxc: 2_000_000_000n,
+      }),
+    ]);
+    expect(d1.txHash).not.toBe(d2.txHash);
+
+    // camt.053 reconciliation matches 0 EUR closing balance on fresh ledger
+    const camtXml = `<Document><BkToCstmrStmt><Stmt><Id>STMT-1</Id><Acct><Id><IBAN>DE89370400440532013000</IBAN></Id></Acct><Bal><Tp><CdOrPrtry><Cd>OPBD</Cd></CdOrPrtry></Tp><Amt Ccy="EUR">0.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal><Bal><Tp><CdOrPrtry><Cd>CLBD</Cd></CdOrPrtry></Tp><Amt Ccy="EUR">0.00</Amt><CdtDbtInd>CRDT</CdtDbtInd></Bal></Stmt></BkToCstmrStmt></Document>`;
+    const recon = await service.reconcileCamt053Statement(camtXml);
+    expect(recon.ledgerMatched).toBe(true);
+    expect(recon.discrepancyMinor).toBe(0n);
   });
 });

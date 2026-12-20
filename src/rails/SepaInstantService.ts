@@ -27,6 +27,38 @@ export interface SepaReconciliationDecision {
   returnPain001Xml?: string;
 }
 
+export class SepaWebhookVerificationError extends Error {
+  public readonly statusCode = 400;
+  public readonly code = 'INVALID_SEPA_WEBHOOK_SIGNATURE';
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'SepaWebhookVerificationError';
+  }
+}
+
+export function buildSepaSignatureHeader(rawBody: string, secret: string): string {
+  return crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest('hex');
+}
+
+export function verifySepaWebhookSignature(
+  rawBody: string,
+  signatureHeader: string | undefined,
+  secret: string
+): void {
+  if (!secret || secret.trim() === '') {
+    throw new SepaWebhookVerificationError('SEPA_WEBHOOK_SECRET is not configured; inbound SEPA webhooks are fail-closed.');
+  }
+  if (!signatureHeader || !/^[0-9a-fA-F]{64}$/.test(signatureHeader.trim())) {
+    throw new SepaWebhookVerificationError('Missing or malformed x-sepa-signature header.');
+  }
+  const expected = crypto.createHmac('sha256', secret).update(rawBody, 'utf8').digest();
+  const actual = Buffer.from(signatureHeader.trim().toLowerCase(), 'hex');
+  if (actual.length !== expected.length || !crypto.timingSafeEqual(actual, expected)) {
+    throw new SepaWebhookVerificationError('SEPA webhook HMAC-SHA256 signature verification failed.');
+  }
+}
+
 export class SepaInstantService {
   private readonly iso20022 = new Iso20022MessageService();
   private readonly creditorName: string;

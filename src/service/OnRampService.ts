@@ -77,7 +77,18 @@ export const OnRampEventTypes = {
   DELIVERED: 'com.oenexa.pay.onramp.delivered.v1',
   MANUAL_REVIEW: 'com.oenexa.pay.onramp.manual_review.v1',
   DISPUTED: 'com.oenexa.pay.onramp.disputed.v1',
+  FAILED: 'com.oenexa.pay.onramp.failed.v1',
 } as const;
+
+export class RailDisabledError extends Error {
+  public readonly statusCode = 503;
+  public readonly code = 'RAIL_DISABLED';
+
+  constructor(rail: OnRampRail) {
+    super(`On-ramp rail '${rail}' is currently paused by operational kill-switch.`);
+    this.name = 'RailDisabledError';
+  }
+}
 
 const NANO_PER_ONXC = 1_000_000_000n;
 const USER_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,63}$/;
@@ -304,6 +315,14 @@ export class OnRampService {
   public async createOrder(input: CreateOnRampOrderInput): Promise<OnRampOrder> {
     const validated = this.validateCreateInput(input);
 
+    // Operational rail kill-switches (fail-closed when explicitly disabled)
+    if (validated.rail === 'CARD' && process.env.ONRAMP_CARD_ENABLED === 'false') {
+      throw new RailDisabledError('CARD');
+    }
+    if (validated.rail === 'SEPA_INSTANT' && process.env.ONRAMP_SEPA_ENABLED === 'false') {
+      throw new RailDisabledError('SEPA_INSTANT');
+    }
+
     // Idempotency check with strict payload fingerprint verification (memory + durable DB read-through)
     const existingId = this.ordersByIdempotency.get(validated.idempotencyKey);
     let existing = existingId ? this.ordersById.get(existingId) : undefined;
@@ -476,6 +495,18 @@ export class OnRampService {
       if (this.persistence) await this.persistence.updateOrderStatus(order);
       this.processedWebhookEvents.add(dedupKey);
       await this.emitEvent(OnRampEventTypes.DISPUTED, order.id, {
+        orderId: order.id,
+        providerEventId: event.id,
+      });
+      return { deduplicated: false, order };
+    }
+
+    if (event.type === 'payment_intent.payment_failed') {
+      order.status = 'FAILED';
+      order.updatedAt = new Date().toISOString();
+      if (this.persistence) await this.persistence.updateOrderStatus(order);
+      this.processedWebhookEvents.add(dedupKey);
+      await this.emitEvent(OnRampEventTypes.FAILED, order.id, {
         orderId: order.id,
         providerEventId: event.id,
       });
@@ -703,6 +734,28 @@ export class OnRampService {
       return fromDb;
     }
     return undefined;
+  }
+
+  public async reconcileCamt053Statement(camt053Xml: string): Promise<{
+    statement: ReturnType<SepaInstantService['reconcileBankStatement']>;
+    ledgerSepaClearingMinor: bigint;
+    statementClosingMinor: bigint;
+    discrepancyMinor: bigint;
+    ledgerMatched: boolean;
+  }> {
+    const statement = this.sepaService.reconcileBankStatement(camt053Xml);
+    const ledgerSepaClearingMinor = this.persistence
+      ? await this.persistence.getLedgerBalanceByAccount(LedgerAccounts.FIAT_SEPA_CLEARING, statement.currency)
+      : this.ledger.getAccountBalance(LedgerAccounts.FIAT_SEPA_CLEARING, statement.currency);
+    const statementClosingMinor = BigInt(Math.round(statement.closingBalance * 100));
+    const discrepancyMinor = statementClosingMinor - ledgerSepaClearingMinor;
+    return {
+      statement,
+      ledgerSepaClearingMinor,
+      statementClosingMinor,
+      discrepancyMinor,
+      ledgerMatched: statement.isReconciled && discrepancyMinor === 0n,
+    };
   }
 
   public getOutbox(): CloudEvent<any>[] {
