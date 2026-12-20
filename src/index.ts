@@ -7,8 +7,27 @@ import {
   PaymentValidationError,
   validateSettlePaymentInput,
 } from './validation/paymentValidator.js';
-import { StripeWebhookVerificationError } from './adapters/StripeCardAdapter.js';
-import { ComplianceBlockedError, ComplianceUnavailableError } from './compliance/ComplianceGate.js';
+import {
+  StripeCardAdapter,
+  StripeWebhookVerificationError,
+} from './adapters/StripeCardAdapter.js';
+import {
+  ComplianceBlockedError,
+  ComplianceGate,
+  ComplianceUnavailableError,
+  type KycProfileProvider,
+} from './compliance/ComplianceGate.js';
+import { DoubleEntryLedger } from './ledger/DoubleEntryLedger.js';
+import { SepaInstantService } from './rails/SepaInstantService.js';
+import {
+  HttpOnxNodeRpcAdapter,
+  TreasuryDeliveryWorker,
+  type TreasurySigner,
+} from './treasury/TreasuryDeliveryWorker.js';
+import { OnRampService } from './service/OnRampService.js';
+import { PostgresOnRampRepository } from './db/PostgresOnRampRepository.js';
+
+export * from './db/PostgresOnRampRepository.js';
 
 export * from './domain/types.js';
 export * from './domain/events.js';
@@ -26,9 +45,59 @@ export * from './service/OnRampService.js';
 
 export const pay = new PaymentService();
 export const settlementBridge = new MerchantSettlementLedgerBridge();
+export const onRampLedger = new DoubleEntryLedger();
+export const onRampPersistence = process.env.DATABASE_URL
+  ? new PostgresOnRampRepository(process.env.DATABASE_URL)
+  : undefined;
+
+const defaultKycProvider: KycProfileProvider = {
+  async getProfile(userId: string) {
+    // Fail-closed unless ONRAMP_SANDBOX_AUTO_KYC=true is explicitly enabled for sandbox testing
+    if (process.env.ONRAMP_SANDBOX_AUTO_KYC === 'true') {
+      return {
+        userId,
+        kycStatus: 'VERIFIED',
+        tier: 'TIER_1',
+        sanctioned: false,
+        dailySpentMinor: 0n,
+        monthlySpentMinor: 0n,
+      };
+    }
+    return null;
+  },
+  async isAddressSanctioned() {
+    return false;
+  },
+};
+
+const failClosedSigner: TreasurySigner = {
+  getTreasuryAddress() {
+    return process.env.ONX_TREASURY_ADDRESS || '0x0000000000000000000000000000000000000000';
+  },
+  async signTransfer() {
+    throw new Error('VAULT_SIGNER_NOT_CONFIGURED: Treasury ML-DSA-65 signer is fail-closed.');
+  },
+};
+
+export const onRamp = new OnRampService({
+  ledger: onRampLedger,
+  complianceGate: new ComplianceGate(defaultKycProvider),
+  cardAdapter: new StripeCardAdapter(),
+  sepaService: new SepaInstantService(),
+  treasuryWorker: new TreasuryDeliveryWorker({
+    signer: failClosedSigner,
+    rpc: new HttpOnxNodeRpcAdapter(),
+  }),
+  persistence: onRampPersistence,
+});
+
 const PORT = Number(process.env.PORT) || 8086;
 
-function parseJsonBody(req: http.IncomingMessage): Promise<any> {
+function serializeBigIntJson(value: unknown): string {
+  return JSON.stringify(value, (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+}
+
+function readRawBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     let body = '';
     req.on('data', (chunk) => {
@@ -38,16 +107,19 @@ function parseJsonBody(req: http.IncomingMessage): Promise<any> {
         reject(new Error('Payload too large'));
       }
     });
-    req.on('end', () => {
-      if (!body.trim()) return resolve({});
-      try {
-        resolve(JSON.parse(body));
-      } catch (err) {
-        reject(new Error('Malformed JSON payload'));
-      }
-    });
+    req.on('end', () => resolve(body));
     req.on('error', reject);
   });
+}
+
+async function parseJsonBody(req: http.IncomingMessage): Promise<any> {
+  const body = await readRawBody(req);
+  if (!body.trim()) return {};
+  try {
+    return JSON.parse(body);
+  } catch {
+    throw new Error('Malformed JSON payload');
+  }
 }
 
 export const server = http.createServer(async (req, res) => {
@@ -58,8 +130,74 @@ export const server = http.createServer(async (req, res) => {
 
   try {
     if (url === '/health' && method === 'GET') {
+      const dbHealthy = onRampPersistence ? await onRampPersistence.isConnected() : null;
       res.writeHead(200);
-      return res.end(JSON.stringify({ status: 'UP', service: 'oenexa-pay', timestamp: new Date().toISOString() }));
+      return res.end(
+        JSON.stringify({
+          status: 'UP',
+          service: 'oenexa-pay',
+          database: dbHealthy === null ? 'memory' : dbHealthy ? 'connected' : 'degraded',
+          stripeConfigured: Boolean(process.env.STRIPE_SECRET_KEY),
+          treasuryAutoDelivery: process.env.TREASURY_AUTODELIVERY_ENABLED === 'true',
+          timestamp: new Date().toISOString(),
+        })
+      );
+    }
+
+    if (url.startsWith('/api/v1/onramp/quote') && method === 'GET') {
+      const parsedUrl = new URL(url, 'http://localhost');
+      const rail = (parsedUrl.searchParams.get('rail') || 'CARD') as 'CARD' | 'SEPA_INSTANT';
+      const fiatAmount = parsedUrl.searchParams.get('fiatAmount') || '';
+      const fiatCurrency = parsedUrl.searchParams.get('fiatCurrency') || 'EUR';
+      const quote = onRamp.computeQuote({ rail, fiatAmount, fiatCurrency });
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, data: quote }));
+    }
+
+    if (url === '/api/v1/onramp/orders' && method === 'POST') {
+      const body = await parseJsonBody(req);
+      const headerIdemp =
+        typeof req.headers['idempotency-key'] === 'string' ? req.headers['idempotency-key'] : undefined;
+      const payload =
+        typeof body === 'object' && body !== null && !Array.isArray(body)
+          ? { ...body, idempotencyKey: body.idempotencyKey ?? headerIdemp }
+          : body;
+      const order = await onRamp.createOrder(payload);
+      res.writeHead(201);
+      return res.end(serializeBigIntJson({ success: true, data: order }));
+    }
+
+    if (url.startsWith('/api/v1/onramp/orders/') && method === 'GET') {
+      const orderId = decodeURIComponent(url.replace('/api/v1/onramp/orders/', '').split('?')[0].trim());
+      const order = onRamp.getOrder(orderId);
+      if (!order) {
+        res.writeHead(404);
+        return res.end(JSON.stringify({ success: false, code: 'NOT_FOUND', error: `Order '${orderId}' not found` }));
+      }
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, data: order }));
+    }
+
+    if (url === '/api/v1/webhooks/stripe' && method === 'POST') {
+      const rawBody = await readRawBody(req);
+      const sig = typeof req.headers['stripe-signature'] === 'string' ? req.headers['stripe-signature'] : undefined;
+      const result = await onRamp.handleStripeWebhook(rawBody, sig);
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, ...result }));
+    }
+
+    if (url === '/api/v1/webhooks/sepa' && method === 'POST') {
+      const body = await parseJsonBody(req);
+      if (typeof body !== 'object' || body === null || !body.providerEventId || !body.reference) {
+        res.writeHead(400);
+        return res.end(JSON.stringify({ success: false, code: 'VALIDATION_ERROR', error: 'Invalid SEPA webhook payload' }));
+      }
+      const result = await onRamp.handleSepaInbound({
+        ...body,
+        amountMinor: BigInt(String(body.amountMinor ?? '0')),
+      });
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, ...result }));
     }
 
     if (url === '/api/pay/outbox' && method === 'GET') {

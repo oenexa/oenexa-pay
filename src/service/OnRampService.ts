@@ -5,6 +5,7 @@ import {
   LedgerAccounts,
   type AtomicLedgerPosting,
 } from '../ledger/DoubleEntryLedger.js';
+import type { OnRampPersistencePort } from '../db/PostgresOnRampRepository.js';
 import { ComplianceGate } from '../compliance/ComplianceGate.js';
 import type { CardProcessorAdapter } from '../adapters/StripeCardAdapter.js';
 import {
@@ -50,6 +51,7 @@ export interface OnRampOrder {
   destinationAddress: string;
   providerRef?: string;
   clientSecret?: string;
+  checkoutUrl?: string;
   sepaInstructions?: SepaDepositInstructions;
   delivery?: TreasuryDeliveryResult;
   manualReviewReason?: string;
@@ -81,12 +83,26 @@ const NANO_PER_ONXC = 1_000_000_000n;
 const USER_ID_REGEX = /^[a-zA-Z0-9][a-zA-Z0-9_-]{2,63}$/;
 const IDEMP_REGEX = /^[a-zA-Z0-9._:-]{8,128}$/;
 
+export interface OnRampQuote {
+  rail: OnRampRail;
+  fiatCurrency: string;
+  fiatAmountMinor: bigint;
+  fiatFeeMinor: bigint;
+  fiatNetMinor: bigint;
+  feeBps: bigint;
+  onxcAmountNano: bigint;
+  onxcDisplayAmount: string;
+  priceMinorPerOnxc: bigint;
+  expiresAt: string;
+}
+
 export interface OnRampServiceConfig {
   ledger: DoubleEntryLedger;
   complianceGate: ComplianceGate;
   cardAdapter: CardProcessorAdapter;
   sepaService: SepaInstantService;
   treasuryWorker: TreasuryDeliveryWorker;
+  persistence?: OnRampPersistencePort;
   /** Fixed or oracle price: minor fiat units per 1 ONXC (e.g., 100n = €1.00 / ONXC). */
   onxcPriceMinorPerUnit?: bigint;
   /** Card fee in basis points (e.g., 250 = 2.50%). */
@@ -94,6 +110,7 @@ export interface OnRampServiceConfig {
   /** SEPA Instant fee in basis points (e.g., 50 = 0.50%). */
   sepaFeeBps?: bigint;
   quoteTtlMs?: number;
+  publicBaseUrl?: string;
 }
 
 export class OnRampService {
@@ -102,10 +119,12 @@ export class OnRampService {
   private readonly cardAdapter: CardProcessorAdapter;
   private readonly sepaService: SepaInstantService;
   private readonly treasuryWorker: TreasuryDeliveryWorker;
+  private readonly persistence?: OnRampPersistencePort;
   private readonly onxcPriceMinorPerUnit: bigint;
   private readonly cardFeeBps: bigint;
   private readonly sepaFeeBps: bigint;
   private readonly quoteTtlMs: number;
+  private readonly publicBaseUrl: string;
 
   private ordersById = new Map<string, OnRampOrder>();
   private ordersByIdempotency = new Map<string, string>();
@@ -120,10 +139,68 @@ export class OnRampService {
     this.cardAdapter = config.cardAdapter;
     this.sepaService = config.sepaService;
     this.treasuryWorker = config.treasuryWorker;
+    this.persistence = config.persistence;
     this.onxcPriceMinorPerUnit = config.onxcPriceMinorPerUnit ?? 100n; // default 1.00 fiat per ONXC
     this.cardFeeBps = config.cardFeeBps ?? 250n; // 2.50%
     this.sepaFeeBps = config.sepaFeeBps ?? 50n; // 0.50%
     this.quoteTtlMs = config.quoteTtlMs ?? 5 * 60 * 1000;
+    this.publicBaseUrl = (config.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? 'https://oenexa.com').replace(
+      /\/+$/,
+      ''
+    );
+  }
+
+  public computeQuote(params: {
+    rail: OnRampRail;
+    fiatAmount: string;
+    fiatCurrency: string;
+  }): OnRampQuote {
+    const issues: ValidationIssue[] = [];
+    const rail = params.rail === 'CARD' || params.rail === 'SEPA_INSTANT' ? params.rail : null;
+    if (!rail) {
+      issues.push({ field: 'rail', code: 'INVALID_RAIL', message: 'rail must be CARD or SEPA_INSTANT.' });
+    }
+    const parsedAmount = validatePositiveAmount(params.fiatAmount, 'fiatAmount', issues);
+    const fiatCurrency = typeof params.fiatCurrency === 'string' ? params.fiatCurrency.trim().toUpperCase() : '';
+    const fiatRegistry = FiatCurrencyRegistry.getInstance();
+    if (rail === 'SEPA_INSTANT' && fiatCurrency !== 'EUR') {
+      issues.push({ field: 'fiatCurrency', code: 'UNSUPPORTED_RAIL_CURRENCY', message: 'SEPA_INSTANT requires EUR.' });
+    } else if (rail === 'CARD' && !fiatRegistry.supportsRail(fiatCurrency, 'CARDS')) {
+      issues.push({
+        field: 'fiatCurrency',
+        code: 'UNSUPPORTED_RAIL_CURRENCY',
+        message: `Currency '${fiatCurrency}' is not supported for CARD on-ramp.`,
+      });
+    }
+    if (issues.length > 0 || parsedAmount === null || !rail) {
+      throw new PaymentValidationError(issues);
+    }
+
+    const fiatAmountMinor = fiatRegistry.toMinorUnits(parsedAmount, fiatCurrency);
+    const feeBps = rail === 'CARD' ? this.cardFeeBps : this.sepaFeeBps;
+    const fiatFeeMinor = (fiatAmountMinor * feeBps) / 10_000n;
+    const fiatNetMinor = fiatAmountMinor - fiatFeeMinor;
+    if (fiatNetMinor <= 0n) {
+      throw new PaymentValidationError([
+        { field: 'fiatAmount', code: 'AMOUNT_BELOW_FEE', message: 'fiatAmount must exceed processing fee.' },
+      ]);
+    }
+    const onxcAmountNano = (fiatNetMinor * NANO_PER_ONXC) / this.onxcPriceMinorPerUnit;
+    const whole = onxcAmountNano / NANO_PER_ONXC;
+    const frac = (onxcAmountNano % NANO_PER_ONXC).toString().padStart(9, '0').slice(0, 4);
+
+    return {
+      rail,
+      fiatCurrency,
+      fiatAmountMinor,
+      fiatFeeMinor,
+      fiatNetMinor,
+      feeBps,
+      onxcAmountNano,
+      onxcDisplayAmount: `${whole.toString()}.${frac}`,
+      priceMinorPerOnxc: this.onxcPriceMinorPerUnit,
+      expiresAt: new Date(Date.now() + this.quoteTtlMs).toISOString(),
+    };
   }
 
   private validateCreateInput(input: unknown): {
@@ -289,15 +366,31 @@ export class OnRampService {
     };
 
     if (validated.rail === 'CARD') {
-      const pi = await this.cardAdapter.createPaymentIntent({
-        amountMinor: validated.fiatAmountMinor,
-        currency: validated.fiatCurrency,
-        orderId,
-        userId: validated.userId,
-        idempotencyKey: validated.idempotencyKey,
-      });
+      const whole = onxcAmountNano / NANO_PER_ONXC;
+      const frac = (onxcAmountNano % NANO_PER_ONXC).toString().padStart(9, '0').slice(0, 4);
+      const onxcDisplay = `${whole.toString()}.${frac}`;
+      const pi =
+        typeof this.cardAdapter.createCheckoutSession === 'function'
+          ? await this.cardAdapter.createCheckoutSession({
+              amountMinor: validated.fiatAmountMinor,
+              currency: validated.fiatCurrency,
+              orderId,
+              userId: validated.userId,
+              onxcDisplayAmount: onxcDisplay,
+              successUrl: `${this.publicBaseUrl}/buy?order=${orderId}&status=success`,
+              cancelUrl: `${this.publicBaseUrl}/buy?order=${orderId}&status=cancelled`,
+              idempotencyKey: validated.idempotencyKey,
+            })
+          : await this.cardAdapter.createPaymentIntent({
+              amountMinor: validated.fiatAmountMinor,
+              currency: validated.fiatCurrency,
+              orderId,
+              userId: validated.userId,
+              idempotencyKey: validated.idempotencyKey,
+            });
       order.providerRef = pi.providerRef;
       order.clientSecret = pi.clientSecret;
+      order.checkoutUrl = pi.checkoutUrl;
       this.ordersByProviderRef.set(pi.providerRef, orderId);
     } else {
       const instructions = this.sepaService.buildDepositInstructions(orderId, validated.fiatAmountMinor);
@@ -305,6 +398,9 @@ export class OnRampService {
       this.ordersBySepaRef.set(instructions.reference, orderId);
     }
 
+    if (this.persistence) {
+      await this.persistence.saveOrder(order);
+    }
     this.ordersById.set(orderId, order);
     this.ordersByIdempotency.set(validated.idempotencyKey, orderId);
     this.emitEvent(OnRampEventTypes.ORDER_CREATED, orderId, {
@@ -352,12 +448,14 @@ export class OnRampService {
       return { deduplicated: false, order };
     }
 
-    if (event.type !== 'payment_intent.succeeded') {
+    if (event.type !== 'payment_intent.succeeded' && event.type !== 'checkout.session.completed') {
       this.processedWebhookEvents.add(dedupKey);
       return { deduplicated: false, order };
     }
 
-    const receivedMinor = BigInt(event.data.object.amount_received ?? event.data.object.amount ?? 0);
+    const receivedMinor = BigInt(
+      event.data.object.amount_received ?? event.data.object.amount_total ?? event.data.object.amount ?? 0
+    );
     if (receivedMinor !== order.fiatAmountMinor) {
       order.status = 'MANUAL_REVIEW';
       order.manualReviewReason = `Stripe amount mismatch: received ${receivedMinor}, expected ${order.fiatAmountMinor}.`;
@@ -448,15 +546,21 @@ export class OnRampService {
       });
     }
 
-    this.ledger.postJournal({
+    const fiatJournal = this.ledger.postJournal({
       orderId: order.id,
       journalType: 'ONRAMP_FIAT_SETTLEMENT',
       idempotencyKey: `jrnl:fiat:${order.id}`,
       postings: fiatPostings,
     });
+    if (this.persistence) {
+      await this.persistence.saveLedgerJournal(fiatJournal);
+    }
 
     order.status = 'FIAT_SETTLED';
     order.updatedAt = new Date().toISOString();
+    if (this.persistence) {
+      await this.persistence.updateOrderStatus(order);
+    }
     this.emitEvent(OnRampEventTypes.FIAT_SETTLED, order.id, {
       orderId: order.id,
       rail: order.rail,
@@ -478,7 +582,7 @@ export class OnRampService {
       amountNanoOnxc: order.onxcAmountNano,
     });
 
-    this.ledger.postJournal({
+    const onxcJournal = this.ledger.postJournal({
       orderId: order.id,
       journalType: 'ONRAMP_ONXC_DELIVERY',
       idempotencyKey: `jrnl:onxc:${order.id}`,
@@ -498,10 +602,16 @@ export class OnRampService {
         },
       ],
     });
+    if (this.persistence) {
+      await this.persistence.saveLedgerJournal(onxcJournal);
+    }
 
     order.delivery = delivery;
     order.status = 'DELIVERED';
     order.updatedAt = new Date().toISOString();
+    if (this.persistence) {
+      await this.persistence.updateOrderStatus(order);
+    }
     this.emitEvent(OnRampEventTypes.DELIVERED, order.id, {
       orderId: order.id,
       txHash: delivery.txHash,

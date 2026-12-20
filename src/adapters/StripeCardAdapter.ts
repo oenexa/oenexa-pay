@@ -20,8 +20,20 @@ export interface StripePaymentIntentRequest {
 
 export interface StripePaymentIntentResponse {
   providerRef: string;
-  clientSecret: string;
+  clientSecret?: string;
+  checkoutUrl?: string;
   status: string;
+}
+
+export interface StripeCheckoutSessionRequest {
+  amountMinor: bigint;
+  currency: string;
+  orderId: string;
+  userId: string;
+  onxcDisplayAmount: string;
+  successUrl: string;
+  cancelUrl: string;
+  idempotencyKey: string;
 }
 
 export interface StripeWebhookEvent {
@@ -32,7 +44,9 @@ export interface StripeWebhookEvent {
       id: string;
       amount?: number;
       amount_received?: number;
+      amount_total?: number;
       currency?: string;
+      client_reference_id?: string;
       metadata?: Record<string, string>;
       status?: string;
     };
@@ -41,6 +55,7 @@ export interface StripeWebhookEvent {
 
 export interface CardProcessorAdapter {
   createPaymentIntent(req: StripePaymentIntentRequest): Promise<StripePaymentIntentResponse>;
+  createCheckoutSession?(req: StripeCheckoutSessionRequest): Promise<StripePaymentIntentResponse>;
   verifyWebhookEvent(rawBody: string, signatureHeader: string | undefined): StripeWebhookEvent;
 }
 
@@ -164,6 +179,53 @@ export class StripeCardAdapter implements CardProcessorAdapter {
       providerRef: String(json.id),
       clientSecret: String(json.client_secret),
       status: String(json.status ?? 'requires_payment_method'),
+    };
+  }
+
+  /**
+   * Creates a PCI SAQ-A hosted Stripe Checkout Session for buying ONXC by Card.
+   */
+  public async createCheckoutSession(
+    req: StripeCheckoutSessionRequest
+  ): Promise<StripePaymentIntentResponse> {
+    if (!this.secretKey) {
+      throw new Error('STRIPE_SECRET_KEY is not configured; card checkout is fail-closed.');
+    }
+
+    const body = new URLSearchParams({
+      mode: 'payment',
+      'payment_method_types[0]': 'card',
+      'line_items[0][price_data][currency]': req.currency.toLowerCase(),
+      'line_items[0][price_data][unit_amount]': req.amountMinor.toString(),
+      'line_items[0][price_data][product_data][name]': `ONXC Purchase (${req.onxcDisplayAmount} ONXC)`,
+      'line_items[0][quantity]': '1',
+      client_reference_id: req.orderId,
+      success_url: req.successUrl,
+      cancel_url: req.cancelUrl,
+      'metadata[oenexa_order_id]': req.orderId,
+      'metadata[oenexa_user_id]': req.userId,
+    });
+
+    const response = await fetch(`${this.apiBaseUrl}/checkout/sessions`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${this.secretKey}`,
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Idempotency-Key': `cs_${req.idempotencyKey}`,
+      },
+      body: body.toString(),
+    });
+
+    const json = (await response.json()) as any;
+    if (!response.ok || !json?.id || !json?.url) {
+      const msg = json?.error?.message || `Stripe Checkout API error (${response.status})`;
+      throw new Error(`Stripe Checkout Session creation failed: ${msg}`);
+    }
+
+    return {
+      providerRef: String(json.id),
+      checkoutUrl: String(json.url),
+      status: String(json.status ?? 'open'),
     };
   }
 
