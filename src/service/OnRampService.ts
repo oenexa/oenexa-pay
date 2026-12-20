@@ -25,6 +25,12 @@ import {
   type ValidationIssue,
 } from '../validation/paymentValidator.js';
 import { FiatCurrencyRegistry } from '../registry/FiatCurrencyRegistry.js';
+import {
+  FeeScheduleManager,
+  type AdminFeeOverrideInput,
+  type EffectiveFeeSchedule,
+  type FeeAuditEntry,
+} from '../config/FeeScheduleManager.js';
 
 export type OnRampRail = 'CARD' | 'SEPA_INSTANT';
 export type OnRampOrderStatus =
@@ -101,6 +107,10 @@ export interface OnRampQuote {
   fiatFeeMinor: bigint;
   fiatNetMinor: bigint;
   feeBps: bigint;
+  sepaFlatFeeMinor: bigint;
+  promoApplied: boolean;
+  overrideActive: boolean;
+  overrideReason: string | null;
   onxcAmountNano: bigint;
   onxcDisplayAmount: string;
   priceMinorPerOnxc: bigint;
@@ -114,12 +124,16 @@ export interface OnRampServiceConfig {
   sepaService: SepaInstantService;
   treasuryWorker: TreasuryDeliveryWorker;
   persistence?: OnRampPersistencePort;
+  feeSchedule?: FeeScheduleManager;
   /** Fixed or oracle price: minor fiat units per 1 ONXC (e.g., 100n = €1.00 / ONXC). */
   onxcPriceMinorPerUnit?: bigint;
   /** Card fee in basis points (e.g., 250 = 2.50%). */
   cardFeeBps?: bigint;
-  /** SEPA Instant fee in basis points (e.g., 50 = 0.50%). */
+  /** SEPA Instant fee in basis points (e.g., 15 = 0.15% ultra-low). */
   sepaFeeBps?: bigint;
+  sepaFlatFeeMinor?: bigint;
+  sepaMinFeeMinor?: bigint;
+  promoZeroFeeThresholdMinor?: bigint | null;
   quoteTtlMs?: number;
   publicBaseUrl?: string;
 }
@@ -131,9 +145,8 @@ export class OnRampService {
   private readonly sepaService: SepaInstantService;
   private readonly treasuryWorker: TreasuryDeliveryWorker;
   private readonly persistence?: OnRampPersistencePort;
+  private readonly feeSchedule: FeeScheduleManager;
   private readonly onxcPriceMinorPerUnit: bigint;
-  private readonly cardFeeBps: bigint;
-  private readonly sepaFeeBps: bigint;
   private readonly quoteTtlMs: number;
   private readonly publicBaseUrl: string;
 
@@ -152,8 +165,17 @@ export class OnRampService {
     this.treasuryWorker = config.treasuryWorker;
     this.persistence = config.persistence;
     this.onxcPriceMinorPerUnit = config.onxcPriceMinorPerUnit ?? 100n; // default 1.00 fiat per ONXC
-    this.cardFeeBps = config.cardFeeBps ?? 250n; // 2.50%
-    this.sepaFeeBps = config.sepaFeeBps ?? 50n; // 0.50%
+    this.feeSchedule =
+      config.feeSchedule ??
+      new FeeScheduleManager({
+        ...(config.cardFeeBps !== undefined ? { cardFeeBps: config.cardFeeBps } : {}),
+        ...(config.sepaFeeBps !== undefined ? { sepaFeeBps: config.sepaFeeBps } : {}),
+        ...(config.sepaFlatFeeMinor !== undefined ? { sepaFlatFeeMinor: config.sepaFlatFeeMinor } : {}),
+        ...(config.sepaMinFeeMinor !== undefined ? { sepaMinFeeMinor: config.sepaMinFeeMinor } : {}),
+        ...(config.promoZeroFeeThresholdMinor !== undefined
+          ? { promoZeroFeeThresholdMinor: config.promoZeroFeeThresholdMinor }
+          : {}),
+      });
     this.quoteTtlMs = config.quoteTtlMs ?? 5 * 60 * 1000;
     this.publicBaseUrl = (config.publicBaseUrl ?? process.env.PUBLIC_BASE_URL ?? 'https://oenexa.com').replace(
       /\/+$/,
@@ -188,8 +210,8 @@ export class OnRampService {
     }
 
     const fiatAmountMinor = fiatRegistry.toMinorUnits(parsedAmount, fiatCurrency);
-    const feeBps = rail === 'CARD' ? this.cardFeeBps : this.sepaFeeBps;
-    const fiatFeeMinor = (fiatAmountMinor * feeBps) / 10_000n;
+    const feeCalc = this.feeSchedule.calculateFee(rail, fiatAmountMinor);
+    const fiatFeeMinor = feeCalc.feeMinor;
     const fiatNetMinor = fiatAmountMinor - fiatFeeMinor;
     if (fiatNetMinor <= 0n) {
       throw new PaymentValidationError([
@@ -206,11 +228,63 @@ export class OnRampService {
       fiatAmountMinor,
       fiatFeeMinor,
       fiatNetMinor,
-      feeBps,
+      feeBps: feeCalc.effectiveBps,
+      sepaFlatFeeMinor: feeCalc.sepaFlatFeeMinor,
+      promoApplied: feeCalc.promoApplied,
+      overrideActive: feeCalc.overrideActive,
+      overrideReason: feeCalc.overrideReason,
       onxcAmountNano,
       onxcDisplayAmount: `${whole.toString()}.${frac}`,
       priceMinorPerOnxc: this.onxcPriceMinorPerUnit,
       expiresAt: new Date(Date.now() + this.quoteTtlMs).toISOString(),
+    };
+  }
+
+  public getFeeSchedule(): EffectiveFeeSchedule {
+    return this.feeSchedule.getEffectiveSchedule();
+  }
+
+  public setAdminFeeOverride(input: AdminFeeOverrideInput): EffectiveFeeSchedule {
+    return this.feeSchedule.setOverride(input);
+  }
+
+  public clearAdminFeeOverride(updatedBy?: string, reason?: string): EffectiveFeeSchedule {
+    return this.feeSchedule.clearOverride(updatedBy, reason);
+  }
+
+  public getFeeAuditLog(): FeeAuditEntry[] {
+    return this.feeSchedule.getAuditLog();
+  }
+
+  public async getSepaOrderDetails(orderId: string): Promise<{
+    orderId: string;
+    status: OnRampOrderStatus;
+    fiatCurrency: string;
+    fiatAmountMinor: bigint;
+    fiatFeeMinor: bigint;
+    fiatNetMinor: bigint;
+    onxcAmountNano: bigint;
+    destinationAddress: string;
+    quoteExpiresAt: string;
+    sepaInstructions: SepaDepositInstructions;
+    delivery?: TreasuryDeliveryResult;
+  } | null> {
+    const order = await this.findOrderDurable(orderId);
+    if (!order || order.rail !== 'SEPA_INSTANT' || !order.sepaInstructions) {
+      return null;
+    }
+    return {
+      orderId: order.id,
+      status: order.status,
+      fiatCurrency: order.fiatCurrency,
+      fiatAmountMinor: order.fiatAmountMinor,
+      fiatFeeMinor: order.fiatFeeMinor,
+      fiatNetMinor: order.fiatNetMinor,
+      onxcAmountNano: order.onxcAmountNano,
+      destinationAddress: order.destinationAddress,
+      quoteExpiresAt: order.quoteExpiresAt,
+      sepaInstructions: order.sepaInstructions,
+      ...(order.delivery ? { delivery: order.delivery } : {}),
     };
   }
 
@@ -360,8 +434,8 @@ export class OnRampService {
       recordedSpent,
     });
 
-    const feeBps = validated.rail === 'CARD' ? this.cardFeeBps : this.sepaFeeBps;
-    const fiatFeeMinor = (validated.fiatAmountMinor * feeBps) / 10_000n;
+    const feeCalc = this.feeSchedule.calculateFee(validated.rail, validated.fiatAmountMinor);
+    const fiatFeeMinor = feeCalc.feeMinor;
     const fiatNetMinor = validated.fiatAmountMinor - fiatFeeMinor;
     if (fiatNetMinor <= 0n) {
       throw new PaymentValidationError([

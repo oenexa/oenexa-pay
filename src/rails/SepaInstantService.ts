@@ -9,6 +9,8 @@ export interface SepaDepositInstructions {
   reference: string;
   currency: 'EUR';
   expectedAmountMinor: bigint;
+  expectedAmountFormatted: string;
+  epcQrPayload: string;
 }
 
 export interface InboundSepaTransfer {
@@ -94,14 +96,56 @@ export class SepaInstantService {
     return match[2] === expectedCrc;
   }
 
+  /**
+   * Builds an official EPC069-12 v002 SEPA Credit Transfer QR payload
+   * compatible with European banking apps for 1-tap scan-and-pay.
+   */
+  public buildEpcQrPayload(params: {
+    creditorName: string;
+    creditorIban: string;
+    creditorBic: string;
+    expectedAmountMinor: bigint;
+    reference: string;
+  }): string {
+    const whole = params.expectedAmountMinor / 100n;
+    const cents = (params.expectedAmountMinor % 100n).toString().padStart(2, '0');
+    const amountLine = `EUR${whole.toString()}.${cents}`;
+    return [
+      'BCD',
+      '002',
+      '1',
+      'SCT',
+      params.creditorBic.trim().toUpperCase(),
+      params.creditorName.trim().slice(0, 70),
+      params.creditorIban.replace(/\s+/g, '').toUpperCase(),
+      amountLine,
+      '',
+      '',
+      params.reference.trim().toUpperCase().slice(0, 140),
+    ].join('\n');
+  }
+
   public buildDepositInstructions(orderId: string, expectedAmountMinor: bigint): SepaDepositInstructions {
+    const reference = this.generateReference(orderId);
+    const whole = expectedAmountMinor / 100n;
+    const cents = (expectedAmountMinor % 100n).toString().padStart(2, '0');
+    const expectedAmountFormatted = `${whole.toString()}.${cents}`;
+    const epcQrPayload = this.buildEpcQrPayload({
+      creditorName: this.creditorName,
+      creditorIban: this.creditorIban,
+      creditorBic: this.creditorBic,
+      expectedAmountMinor,
+      reference,
+    });
     return {
       creditorName: this.creditorName,
       creditorIban: this.creditorIban,
       creditorBic: this.creditorBic,
-      reference: this.generateReference(orderId),
+      reference,
       currency: 'EUR',
       expectedAmountMinor,
+      expectedAmountFormatted,
+      epcQrPayload,
     };
   }
 

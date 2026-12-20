@@ -3,6 +3,9 @@ import type { CloudEvent } from '../domain/events.js';
 import type { AtomicLedgerJournal } from '../ledger/DoubleEntryLedger.js';
 import type { OnRampOrder } from '../service/OnRampService.js';
 import type { TreasuryDeliveryResult } from '../treasury/TreasuryDeliveryWorker.js';
+import { SepaInstantService } from '../rails/SepaInstantService.js';
+
+const sepaHydrator = new SepaInstantService();
 
 export interface OnRampPersistencePort {
   isConnected(): Promise<boolean>;
@@ -54,14 +57,31 @@ function mapRowToOrder(row: any): OnRampOrder {
     ...(row.provider_ref ? { providerRef: row.provider_ref } : {}),
     ...(row.sepa_reference
       ? {
-          sepaInstructions: {
-            creditorName: process.env.SEPA_CREDITOR_NAME ?? 'OENEXA CLEARING INSTITUTION',
-            creditorIban: (process.env.SEPA_CREDITOR_IBAN ?? 'DE89370400440532013000').replace(/\s+/g, '').toUpperCase(),
-            creditorBic: (process.env.SEPA_CREDITOR_BIC ?? 'COBADEFFXXX').trim().toUpperCase(),
-            reference: row.sepa_reference,
-            currency: 'EUR',
-            expectedAmountMinor: fiatAmountMinor,
-          },
+          sepaInstructions: (() => {
+            const creditorName = process.env.SEPA_CREDITOR_NAME ?? 'OENEXA CLEARING INSTITUTION';
+            const creditorIban = (process.env.SEPA_CREDITOR_IBAN ?? 'DE89370400440532013000')
+              .replace(/\s+/g, '')
+              .toUpperCase();
+            const creditorBic = (process.env.SEPA_CREDITOR_BIC ?? 'COBADEFFXXX').trim().toUpperCase();
+            const whole = fiatAmountMinor / 100n;
+            const cents = (fiatAmountMinor % 100n).toString().padStart(2, '0');
+            return {
+              creditorName,
+              creditorIban,
+              creditorBic,
+              reference: row.sepa_reference,
+              currency: 'EUR' as const,
+              expectedAmountMinor: fiatAmountMinor,
+              expectedAmountFormatted: `${whole.toString()}.${cents}`,
+              epcQrPayload: sepaHydrator.buildEpcQrPayload({
+                creditorName,
+                creditorIban,
+                creditorBic,
+                expectedAmountMinor: fiatAmountMinor,
+                reference: row.sepa_reference,
+              }),
+            };
+          })(),
         }
       : {}),
     quoteExpiresAt: new Date(row.quote_expires_at).toISOString(),

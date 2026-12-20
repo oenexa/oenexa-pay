@@ -2,6 +2,7 @@ import http from 'node:http';
 import { PaymentService } from './service/PaymentService.js';
 import { MerchantSettlementLedgerBridge } from './service/MerchantSettlementLedgerBridge.js';
 import { FiatCurrencyRegistry } from './registry/FiatCurrencyRegistry.js';
+import { AdminAuthError, verifyAdminToken } from './config/FeeScheduleManager.js';
 import {
   IdempotencyConflictError,
   PaymentValidationError,
@@ -245,6 +246,74 @@ export const server = http.createServer(async (req, res) => {
       );
     }
 
+    if (url === '/api/v1/onramp/fees' && method === 'GET') {
+      const schedule = onRamp.getFeeSchedule();
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, data: schedule }));
+    }
+
+    if (url === '/api/v1/onramp/admin/fees' && method === 'GET') {
+      const token = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'] : undefined;
+      verifyAdminToken(token);
+      res.writeHead(200);
+      return res.end(
+        serializeBigIntJson({
+          success: true,
+          data: {
+            schedule: onRamp.getFeeSchedule(),
+            auditLog: onRamp.getFeeAuditLog(),
+          },
+        })
+      );
+    }
+
+    if (url === '/api/v1/onramp/admin/fees' && method === 'PUT') {
+      const token = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'] : undefined;
+      verifyAdminToken(token);
+      const body = await parseJsonBody(req);
+      const updated = onRamp.setAdminFeeOverride(body);
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, data: updated }));
+    }
+
+    if (url === '/api/v1/onramp/admin/fees' && method === 'DELETE') {
+      const token = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'] : undefined;
+      verifyAdminToken(token);
+      const reset = onRamp.clearAdminFeeOverride('admin', 'Admin manual reset');
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, data: reset }));
+    }
+
+    if (url === '/api/v1/onramp/admin/sepa/settle' && method === 'POST') {
+      const token = typeof req.headers['x-admin-token'] === 'string' ? req.headers['x-admin-token'] : undefined;
+      verifyAdminToken(token);
+      const body = await parseJsonBody(req);
+      if (typeof body !== 'object' || body === null || !body.reference || !body.debtorIban) {
+        res.writeHead(400);
+        return res.end(
+          JSON.stringify({
+            success: false,
+            code: 'VALIDATION_ERROR',
+            error: 'reference, debtorIban, debtorName, debtorBic, and amountMinor are required.',
+          })
+        );
+      }
+      const result = await onRamp.handleSepaInbound({
+        providerEventId:
+          typeof body.providerEventId === 'string' && body.providerEventId.trim()
+            ? body.providerEventId.trim()
+            : `admin-sepa-${Date.now()}`,
+        reference: String(body.reference),
+        amountMinor: BigInt(String(body.amountMinor ?? '0')),
+        currency: String(body.currency ?? 'EUR'),
+        debtorName: String(body.debtorName ?? 'SEPA SENDER'),
+        debtorIban: String(body.debtorIban),
+        debtorBic: String(body.debtorBic ?? 'NOTPROVIDED'),
+      });
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, ...result }));
+    }
+
     if (url.startsWith('/api/v1/onramp/quote') && method === 'GET') {
       const parsedUrl = new URL(url, 'http://localhost');
       const rail = (parsedUrl.searchParams.get('rail') || 'CARD') as 'CARD' | 'SEPA_INSTANT';
@@ -313,6 +382,21 @@ export const server = http.createServer(async (req, res) => {
           },
         })
       );
+    }
+
+    if (url.startsWith('/api/v1/onramp/orders/') && url.split('?')[0].endsWith('/sepa') && method === 'GET') {
+      const orderId = decodeURIComponent(
+        url.split('?')[0].replace('/api/v1/onramp/orders/', '').replace(/\/sepa$/, '').trim()
+      );
+      const details = await onRamp.getSepaOrderDetails(orderId);
+      if (!details) {
+        res.writeHead(404);
+        return res.end(
+          JSON.stringify({ success: false, code: 'NOT_FOUND', error: `SEPA order '${orderId}' not found` })
+        );
+      }
+      res.writeHead(200);
+      return res.end(serializeBigIntJson({ success: true, data: details }));
     }
 
     if (url.startsWith('/api/v1/onramp/orders/') && method === 'GET') {
@@ -461,7 +545,8 @@ export const server = http.createServer(async (req, res) => {
       err instanceof SepaWebhookVerificationError ||
       err instanceof ComplianceBlockedError ||
       err instanceof ComplianceUnavailableError ||
-      err instanceof RailDisabledError
+      err instanceof RailDisabledError ||
+      err instanceof AdminAuthError
     ) {
       res.writeHead(err.statusCode);
       return res.end(
