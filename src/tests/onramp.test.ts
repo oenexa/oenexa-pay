@@ -21,7 +21,9 @@ import {
   type OnxNodeRpcAdapter,
   type TreasurySigner,
 } from '../treasury/TreasuryDeliveryWorker.js';
-import { OnRampService } from '../service/OnRampService.js';
+import { OnRampService, type OnRampOrder } from '../service/OnRampService.js';
+import type { OnRampPersistencePort } from '../db/PostgresOnRampRepository.js';
+import { IdempotencyConflictError } from '../validation/paymentValidator.js';
 
 const WEBHOOK_SECRET = 'whsec_test_oenexa_onramp_secret_32bytes';
 const BUYER_ADDR = `0x${'ab'.repeat(32)}`;
@@ -325,5 +327,117 @@ describe('OENEXA ONXC Fiat On-Ramp (Card + SEPA + Ledger + KYC + Treasury)', () 
         ],
       })
     ).toThrow(/DOUBLE_ENTRY_VIOLATION/);
+  });
+
+  it('enforces crash-safe idempotency, webhook dedup, delivery & outbox persistence across service restarts', async () => {
+    // Shared durable store surviving service restart
+    const dbOrders = new Map<string, OnRampOrder>();
+    const dbWebhooks = new Set<string>();
+    const dbJournals: string[] = [];
+    const dbDeliveries: string[] = [];
+    const dbOutbox: string[] = [];
+
+    const durableStore: OnRampPersistencePort = {
+      isConnected: async () => true,
+      saveOrder: async (o) => {
+        dbOrders.set(o.id, { ...o });
+      },
+      findOrderById: async (id) => dbOrders.get(id) ?? null,
+      findOrderByIdempotencyKey: async (k) =>
+        Array.from(dbOrders.values()).find((o) => o.idempotencyKey === k) ?? null,
+      findOrderByProviderRef: async (ref) =>
+        Array.from(dbOrders.values()).find((o) => o.providerRef === ref) ?? null,
+      findOrderBySepaRef: async (ref) =>
+        Array.from(dbOrders.values()).find((o) => o.sepaInstructions?.reference === ref) ?? null,
+      updateOrderStatus: async (o) => {
+        dbOrders.set(o.id, { ...o });
+      },
+      recordWebhookIfNew: async (w) => {
+        const key = `${w.provider}:${w.providerEventId}`;
+        if (dbWebhooks.has(key)) return false;
+        dbWebhooks.add(key);
+        return true;
+      },
+      saveLedgerJournal: async (j) => {
+        dbJournals.push(j.idempotencyKey);
+      },
+      saveTreasuryDelivery: async (d) => {
+        dbDeliveries.push(d.orderId);
+      },
+      saveOutboxEvent: async (e) => {
+        dbOutbox.push(e.type);
+      },
+      getLedgerBalanceByAccount: async () => 0n,
+      close: async () => undefined,
+    };
+
+    const makeInstance = () => {
+      const base = createTestHarness();
+      const service = new OnRampService({
+        ledger: base.ledger,
+        complianceGate: (base.service as any).complianceGate,
+        cardAdapter: (base.service as any).cardAdapter,
+        sepaService: base.sepaService,
+        treasuryWorker: base.treasuryWorker,
+        persistence: durableStore,
+      });
+      return service;
+    };
+
+    // Instance 1 creates order before restart
+    const instance1 = makeInstance();
+    const created = await instance1.createOrder({
+      userId: 'usr_verified_1',
+      rail: 'CARD',
+      fiatAmount: '50.00',
+      fiatCurrency: 'EUR',
+      destinationAddress: BUYER_ADDR,
+      idempotencyKey: 'crash_safe_key_001',
+    });
+
+    // Instance 2 simulates a cold restart (empty in-memory maps)
+    const instance2 = makeInstance();
+    const replayed = await instance2.createOrder({
+      userId: 'usr_verified_1',
+      rail: 'CARD',
+      fiatAmount: '50.00',
+      fiatCurrency: 'EUR',
+      destinationAddress: BUYER_ADDR,
+      idempotencyKey: 'crash_safe_key_001',
+    });
+    expect(replayed.id).toBe(created.id);
+
+    // Same key with different amount across restart must fail-closed with 409
+    await expect(
+      instance2.createOrder({
+        userId: 'usr_verified_1',
+        rail: 'CARD',
+        fiatAmount: '99.00',
+        fiatCurrency: 'EUR',
+        destinationAddress: BUYER_ADDR,
+        idempotencyKey: 'crash_safe_key_001',
+      })
+    ).rejects.toThrow(IdempotencyConflictError);
+
+    // Instance 3 (another cold restart) receives Stripe webhook for Instance 1's order
+    const instance3 = makeInstance();
+    const body = JSON.stringify({
+      id: 'evt_restart_001',
+      type: 'payment_intent.succeeded',
+      data: { object: { id: created.providerRef, amount_received: 5000, currency: 'eur' } },
+    });
+    const sig = buildStripeSignatureHeader(body, WEBHOOK_SECRET);
+    const settled = await instance3.handleStripeWebhook(body, sig);
+    expect(settled.deduplicated).toBe(false);
+    expect(settled.order?.status).toBe('DELIVERED');
+
+    // Instance 4 (another cold restart) receives duplicate webhook -> deduplicated via DB
+    const instance4 = makeInstance();
+    const dup = await instance4.handleStripeWebhook(body, sig);
+    expect(dup.deduplicated).toBe(true);
+
+    expect(dbJournals).toHaveLength(2);
+    expect(dbDeliveries).toEqual([created.id]);
+    expect(dbOutbox.length).toBeGreaterThanOrEqual(4);
   });
 });

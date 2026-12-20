@@ -1,11 +1,16 @@
 import { Pool, type PoolClient } from 'pg';
+import type { CloudEvent } from '../domain/events.js';
 import type { AtomicLedgerJournal } from '../ledger/DoubleEntryLedger.js';
 import type { OnRampOrder } from '../service/OnRampService.js';
+import type { TreasuryDeliveryResult } from '../treasury/TreasuryDeliveryWorker.js';
 
 export interface OnRampPersistencePort {
   isConnected(): Promise<boolean>;
   saveOrder(order: OnRampOrder): Promise<void>;
   findOrderById(orderId: string): Promise<OnRampOrder | null>;
+  findOrderByIdempotencyKey(idempotencyKey: string): Promise<OnRampOrder | null>;
+  findOrderByProviderRef(providerRef: string): Promise<OnRampOrder | null>;
+  findOrderBySepaRef(sepaReference: string): Promise<OnRampOrder | null>;
   updateOrderStatus(order: OnRampOrder): Promise<void>;
   recordWebhookIfNew(params: {
     id: string;
@@ -16,8 +21,52 @@ export interface OnRampPersistencePort {
     payloadSha256: string;
   }): Promise<boolean>;
   saveLedgerJournal(journal: AtomicLedgerJournal): Promise<void>;
+  saveTreasuryDelivery(delivery: TreasuryDeliveryResult): Promise<void>;
+  saveOutboxEvent(event: CloudEvent<Record<string, unknown>>): Promise<void>;
   getLedgerBalanceByAccount(accountCode: string, asset: string): Promise<bigint>;
   close(): Promise<void>;
+}
+
+const ORDER_SELECT_COLUMNS = `
+  id, idempotency_key, user_id, kyc_check_id, rail, status,
+  fiat_amount_minor, fiat_fee_minor, fiat_currency, onxc_amount_nano,
+  destination_address, provider_ref, sepa_reference, quote_expires_at,
+  created_at, updated_at
+`;
+
+function mapRowToOrder(row: any): OnRampOrder {
+  const fiatAmountMinor = BigInt(row.fiat_amount_minor);
+  const fiatFeeMinor = BigInt(row.fiat_fee_minor);
+  return {
+    id: row.id,
+    idempotencyKey: row.idempotency_key,
+    userId: row.user_id,
+    kycCheckId: row.kyc_check_id,
+    rail: row.rail,
+    status: row.status,
+    fiatAmountMinor,
+    fiatFeeMinor,
+    fiatNetMinor: fiatAmountMinor - fiatFeeMinor,
+    fiatCurrency: String(row.fiat_currency).trim(),
+    onxcAmountNano: BigInt(row.onxc_amount_nano),
+    destinationAddress: row.destination_address,
+    ...(row.provider_ref ? { providerRef: row.provider_ref } : {}),
+    ...(row.sepa_reference
+      ? {
+          sepaInstructions: {
+            creditorName: process.env.SEPA_CREDITOR_NAME ?? 'OENEXA CLEARING INSTITUTION',
+            creditorIban: (process.env.SEPA_CREDITOR_IBAN ?? 'DE89370400440532013000').replace(/\s+/g, '').toUpperCase(),
+            creditorBic: (process.env.SEPA_CREDITOR_BIC ?? 'COBADEFFXXX').trim().toUpperCase(),
+            reference: row.sepa_reference,
+            currency: 'EUR',
+            expectedAmountMinor: fiatAmountMinor,
+          },
+        }
+      : {}),
+    quoteExpiresAt: new Date(row.quote_expires_at).toISOString(),
+    createdAt: new Date(row.created_at).toISOString(),
+    updatedAt: new Date(row.updated_at).toISOString(),
+  };
 }
 
 /**
@@ -82,44 +131,39 @@ export class PostgresOnRampRepository implements OnRampPersistencePort {
 
   public async findOrderById(orderId: string): Promise<OnRampOrder | null> {
     const res = await this.pool.query(
-      `SELECT id, idempotency_key, user_id, kyc_check_id, rail, status,
-              fiat_amount_minor, fiat_fee_minor, fiat_currency, onxc_amount_nano,
-              destination_address, provider_ref, sepa_reference, quote_expires_at,
-              created_at, updated_at
-       FROM onramp_orders
-       WHERE id = $1`,
+      `SELECT ${ORDER_SELECT_COLUMNS} FROM onramp_orders WHERE id = $1`,
       [orderId]
     );
-    const row = res.rows[0];
-    if (!row) return null;
+    return res.rows[0] ? mapRowToOrder(res.rows[0]) : null;
+  }
 
-    const fiatAmountMinor = BigInt(row.fiat_amount_minor);
-    const fiatFeeMinor = BigInt(row.fiat_fee_minor);
-    return {
-      id: row.id,
-      idempotencyKey: row.idempotency_key,
-      userId: row.user_id,
-      kycCheckId: row.kyc_check_id,
-      rail: row.rail,
-      status: row.status,
-      fiatAmountMinor,
-      fiatFeeMinor,
-      fiatNetMinor: fiatAmountMinor - fiatFeeMinor,
-      fiatCurrency: String(row.fiat_currency).trim(),
-      onxcAmountNano: BigInt(row.onxc_amount_nano),
-      destinationAddress: row.destination_address,
-      ...(row.provider_ref ? { providerRef: row.provider_ref } : {}),
-      quoteExpiresAt: new Date(row.quote_expires_at).toISOString(),
-      createdAt: new Date(row.created_at).toISOString(),
-      updatedAt: new Date(row.updated_at).toISOString(),
-    };
+  public async findOrderByIdempotencyKey(idempotencyKey: string): Promise<OnRampOrder | null> {
+    const res = await this.pool.query(
+      `SELECT ${ORDER_SELECT_COLUMNS} FROM onramp_orders WHERE idempotency_key = $1`,
+      [idempotencyKey]
+    );
+    return res.rows[0] ? mapRowToOrder(res.rows[0]) : null;
+  }
+
+  public async findOrderByProviderRef(providerRef: string): Promise<OnRampOrder | null> {
+    const res = await this.pool.query(
+      `SELECT ${ORDER_SELECT_COLUMNS} FROM onramp_orders WHERE provider_ref = $1`,
+      [providerRef]
+    );
+    return res.rows[0] ? mapRowToOrder(res.rows[0]) : null;
+  }
+
+  public async findOrderBySepaRef(sepaReference: string): Promise<OnRampOrder | null> {
+    const res = await this.pool.query(
+      `SELECT ${ORDER_SELECT_COLUMNS} FROM onramp_orders WHERE sepa_reference = $1`,
+      [sepaReference.trim().toUpperCase()]
+    );
+    return res.rows[0] ? mapRowToOrder(res.rows[0]) : null;
   }
 
   public async updateOrderStatus(order: OnRampOrder): Promise<void> {
     await this.pool.query(
-      `UPDATE onramp_orders
-       SET status = $2, updated_at = $3
-       WHERE id = $1`,
+      `UPDATE onramp_orders SET status = $2, updated_at = $3 WHERE id = $1`,
       [order.id, order.status, order.updatedAt]
     );
   }
@@ -178,6 +222,40 @@ export class PostgresOnRampRepository implements OnRampPersistencePort {
     } finally {
       client?.release();
     }
+  }
+
+  public async saveTreasuryDelivery(delivery: TreasuryDeliveryResult): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO treasury_deliveries (
+        id, order_id, destination_address, amount_nano_onxc,
+        tx_hash, block_height, status, attempts, updated_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1, $8)
+      ON CONFLICT (order_id) DO UPDATE
+      SET tx_hash = EXCLUDED.tx_hash,
+          block_height = EXCLUDED.block_height,
+          status = EXCLUDED.status,
+          attempts = treasury_deliveries.attempts + 1,
+          updated_at = EXCLUDED.updated_at`,
+      [
+        delivery.deliveryId,
+        delivery.orderId,
+        delivery.destinationAddress,
+        delivery.amountNanoOnxc.toString(),
+        delivery.txHash,
+        delivery.blockHeight,
+        delivery.status,
+        delivery.confirmedAt,
+      ]
+    );
+  }
+
+  public async saveOutboxEvent(event: CloudEvent<Record<string, unknown>>): Promise<void> {
+    await this.pool.query(
+      `INSERT INTO outbox_events (id, event_type, subject, payload)
+       VALUES ($1, $2, $3, $4::jsonb)
+       ON CONFLICT (id) DO NOTHING`,
+      [event.id, event.type, event.subject ?? '', JSON.stringify(event)]
+    );
   }
 
   public async getLedgerBalanceByAccount(accountCode: string, asset: string): Promise<bigint> {

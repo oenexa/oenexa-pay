@@ -160,7 +160,7 @@ export class TreasuryDeliveryWorker {
     }
 
     const result: TreasuryDeliveryResult = {
-      deliveryId: `tdlv_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+      deliveryId: crypto.randomUUID(),
       orderId: req.orderId,
       destinationAddress: req.destinationAddress,
       amountNanoOnxc: req.amountNanoOnxc,

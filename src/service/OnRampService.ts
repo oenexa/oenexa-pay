@@ -304,22 +304,30 @@ export class OnRampService {
   public async createOrder(input: CreateOnRampOrderInput): Promise<OnRampOrder> {
     const validated = this.validateCreateInput(input);
 
-    // Idempotency check with strict payload fingerprint verification
+    // Idempotency check with strict payload fingerprint verification (memory + durable DB read-through)
     const existingId = this.ordersByIdempotency.get(validated.idempotencyKey);
-    if (existingId) {
-      const existing = this.ordersById.get(existingId);
-      if (existing) {
-        const mismatches: string[] = [];
-        if (existing.userId !== validated.userId) mismatches.push('userId');
-        if (existing.rail !== validated.rail) mismatches.push('rail');
-        if (existing.fiatAmountMinor !== validated.fiatAmountMinor) mismatches.push('fiatAmount');
-        if (existing.fiatCurrency !== validated.fiatCurrency) mismatches.push('fiatCurrency');
-        if (existing.destinationAddress !== validated.destinationAddress) mismatches.push('destinationAddress');
-        if (mismatches.length > 0) {
-          throw new IdempotencyConflictError(validated.idempotencyKey, mismatches);
-        }
-        return existing;
+    let existing = existingId ? this.ordersById.get(existingId) : undefined;
+    if (!existing && this.persistence) {
+      const fromDb = await this.persistence.findOrderByIdempotencyKey(validated.idempotencyKey);
+      if (fromDb) {
+        existing = fromDb;
+        this.ordersById.set(fromDb.id, fromDb);
+        this.ordersByIdempotency.set(fromDb.idempotencyKey, fromDb.id);
+        if (fromDb.providerRef) this.ordersByProviderRef.set(fromDb.providerRef, fromDb.id);
+        if (fromDb.sepaInstructions) this.ordersBySepaRef.set(fromDb.sepaInstructions.reference, fromDb.id);
       }
+    }
+    if (existing) {
+      const mismatches: string[] = [];
+      if (existing.userId !== validated.userId) mismatches.push('userId');
+      if (existing.rail !== validated.rail) mismatches.push('rail');
+      if (existing.fiatAmountMinor !== validated.fiatAmountMinor) mismatches.push('fiatAmount');
+      if (existing.fiatCurrency !== validated.fiatCurrency) mismatches.push('fiatCurrency');
+      if (existing.destinationAddress !== validated.destinationAddress) mismatches.push('destinationAddress');
+      if (mismatches.length > 0) {
+        throw new IdempotencyConflictError(validated.idempotencyKey, mismatches);
+      }
+      return existing;
     }
 
     // Fail-closed KYC / AML / Sanctions & Velocity gate
@@ -403,7 +411,7 @@ export class OnRampService {
     }
     this.ordersById.set(orderId, order);
     this.ordersByIdempotency.set(validated.idempotencyKey, orderId);
-    this.emitEvent(OnRampEventTypes.ORDER_CREATED, orderId, {
+    await this.emitEvent(OnRampEventTypes.ORDER_CREATED, orderId, {
       orderId,
       userId: order.userId,
       rail: order.rail,
@@ -416,7 +424,7 @@ export class OnRampService {
   }
 
   /**
-   * Handles verified Stripe webhooks (`payment_intent.succeeded`, `charge.dispute.created`).
+   * Handles verified Stripe webhooks (`payment_intent.succeeded`, `checkout.session.completed`, `charge.dispute.created`).
    */
   public async handleStripeWebhook(
     rawBody: string,
@@ -429,19 +437,45 @@ export class OnRampService {
     }
 
     const providerRef = event.data.object.id;
-    const orderId = this.ordersByProviderRef.get(providerRef);
-    if (!orderId) {
+    let orderId = this.ordersByProviderRef.get(providerRef);
+    let order = orderId ? this.ordersById.get(orderId) : undefined;
+    if (!order && this.persistence) {
+      const fromDb = await this.persistence.findOrderByProviderRef(providerRef);
+      if (fromDb) {
+        order = fromDb;
+        orderId = fromDb.id;
+        this.ordersById.set(fromDb.id, fromDb);
+        this.ordersByProviderRef.set(providerRef, fromDb.id);
+      }
+    }
+
+    if (this.persistence) {
+      const payloadSha256 = crypto.createHash('sha256').update(rawBody, 'utf8').digest('hex');
+      const isNew = await this.persistence.recordWebhookIfNew({
+        id: crypto.randomUUID(),
+        provider: 'STRIPE',
+        providerEventId: event.id,
+        eventType: event.type,
+        orderId,
+        payloadSha256,
+      });
+      if (!isNew) {
+        this.processedWebhookEvents.add(dedupKey);
+        return { deduplicated: true };
+      }
+    }
+
+    if (!order) {
       this.processedWebhookEvents.add(dedupKey);
       return { deduplicated: false };
     }
 
-    const order = this.ordersById.get(orderId)!;
-
     if (event.type === 'charge.dispute.created') {
       order.status = 'DISPUTED';
       order.updatedAt = new Date().toISOString();
+      if (this.persistence) await this.persistence.updateOrderStatus(order);
       this.processedWebhookEvents.add(dedupKey);
-      this.emitEvent(OnRampEventTypes.DISPUTED, order.id, {
+      await this.emitEvent(OnRampEventTypes.DISPUTED, order.id, {
         orderId: order.id,
         providerEventId: event.id,
       });
@@ -460,8 +494,9 @@ export class OnRampService {
       order.status = 'MANUAL_REVIEW';
       order.manualReviewReason = `Stripe amount mismatch: received ${receivedMinor}, expected ${order.fiatAmountMinor}.`;
       order.updatedAt = new Date().toISOString();
+      if (this.persistence) await this.persistence.updateOrderStatus(order);
       this.processedWebhookEvents.add(dedupKey);
-      this.emitEvent(OnRampEventTypes.MANUAL_REVIEW, order.id, {
+      await this.emitEvent(OnRampEventTypes.MANUAL_REVIEW, order.id, {
         orderId: order.id,
         reason: order.manualReviewReason,
       });
@@ -484,13 +519,43 @@ export class OnRampService {
       return { deduplicated: true };
     }
 
-    const orderId = this.ordersBySepaRef.get(inbound.reference.trim().toUpperCase());
-    if (!orderId) {
+    const normRef = inbound.reference.trim().toUpperCase();
+    let orderId = this.ordersBySepaRef.get(normRef);
+    let order = orderId ? this.ordersById.get(orderId) : undefined;
+    if (!order && this.persistence) {
+      const fromDb = await this.persistence.findOrderBySepaRef(normRef);
+      if (fromDb) {
+        order = fromDb;
+        orderId = fromDb.id;
+        this.ordersById.set(fromDb.id, fromDb);
+        this.ordersBySepaRef.set(normRef, fromDb.id);
+      }
+    }
+
+    if (this.persistence) {
+      const payloadSha256 = crypto
+        .createHash('sha256')
+        .update(JSON.stringify({ ...inbound, amountMinor: inbound.amountMinor.toString() }), 'utf8')
+        .digest('hex');
+      const isNew = await this.persistence.recordWebhookIfNew({
+        id: crypto.randomUUID(),
+        provider: 'SEPA_EMI',
+        providerEventId: inbound.providerEventId,
+        eventType: 'sepa.instant.credit',
+        orderId,
+        payloadSha256,
+      });
+      if (!isNew) {
+        this.processedWebhookEvents.add(dedupKey);
+        return { deduplicated: true };
+      }
+    }
+
+    if (!order) {
       this.processedWebhookEvents.add(dedupKey);
       return { deduplicated: false };
     }
 
-    const order = this.ordersById.get(orderId)!;
     const verification = this.sepaService.verifyInboundTransfer(
       inbound,
       order.sepaInstructions!.reference,
@@ -502,8 +567,9 @@ export class OnRampService {
       order.manualReviewReason = verification.reason;
       order.returnPain001Xml = verification.returnPain001Xml;
       order.updatedAt = new Date().toISOString();
+      if (this.persistence) await this.persistence.updateOrderStatus(order);
       this.processedWebhookEvents.add(dedupKey);
-      this.emitEvent(OnRampEventTypes.MANUAL_REVIEW, order.id, {
+      await this.emitEvent(OnRampEventTypes.MANUAL_REVIEW, order.id, {
         orderId: order.id,
         reason: verification.reason,
       });
@@ -561,7 +627,7 @@ export class OnRampService {
     if (this.persistence) {
       await this.persistence.updateOrderStatus(order);
     }
-    this.emitEvent(OnRampEventTypes.FIAT_SETTLED, order.id, {
+    await this.emitEvent(OnRampEventTypes.FIAT_SETTLED, order.id, {
       orderId: order.id,
       rail: order.rail,
       fiatAmountMinor: order.fiatAmountMinor.toString(),
@@ -570,7 +636,7 @@ export class OnRampService {
 
     // 2. Post ONXC Delivery Liability Journal & Execute Treasury Transfer
     order.status = 'DELIVERING';
-    this.emitEvent(OnRampEventTypes.DELIVERY_REQUESTED, order.id, {
+    await this.emitEvent(OnRampEventTypes.DELIVERY_REQUESTED, order.id, {
       orderId: order.id,
       destinationAddress: order.destinationAddress,
       amountNanoOnxc: order.onxcAmountNano.toString(),
@@ -581,6 +647,9 @@ export class OnRampService {
       destinationAddress: order.destinationAddress,
       amountNanoOnxc: order.onxcAmountNano,
     });
+    if (this.persistence) {
+      await this.persistence.saveTreasuryDelivery(delivery);
+    }
 
     const onxcJournal = this.ledger.postJournal({
       orderId: order.id,
@@ -612,7 +681,7 @@ export class OnRampService {
     if (this.persistence) {
       await this.persistence.updateOrderStatus(order);
     }
-    this.emitEvent(OnRampEventTypes.DELIVERED, order.id, {
+    await this.emitEvent(OnRampEventTypes.DELIVERED, order.id, {
       orderId: order.id,
       txHash: delivery.txHash,
       explorerUrl: delivery.explorerUrl,
@@ -640,14 +709,17 @@ export class OnRampService {
     return [...this.outbox];
   }
 
-  private emitEvent(type: string, subject: string, data: Record<string, unknown>): void {
-    this.outbox.push(
-      createCloudEvent({
-        type,
-        source: 'https://api.oenexa.com/v1/onramp',
-        subject,
-        data,
-      })
-    );
+  private async emitEvent(type: string, subject: string, data: Record<string, unknown>): Promise<void> {
+    const ev = createCloudEvent({
+      type,
+      source: 'https://api.oenexa.com/v1/onramp',
+      subject,
+      data,
+    });
+    ev.id = crypto.randomUUID();
+    this.outbox.push(ev);
+    if (this.persistence) {
+      await this.persistence.saveOutboxEvent(ev);
+    }
   }
 }
