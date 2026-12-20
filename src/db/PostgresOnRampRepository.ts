@@ -5,6 +5,7 @@ import type { OnRampOrder } from '../service/OnRampService.js';
 export interface OnRampPersistencePort {
   isConnected(): Promise<boolean>;
   saveOrder(order: OnRampOrder): Promise<void>;
+  findOrderById(orderId: string): Promise<OnRampOrder | null>;
   updateOrderStatus(order: OnRampOrder): Promise<void>;
   recordWebhookIfNew(params: {
     id: string;
@@ -15,6 +16,7 @@ export interface OnRampPersistencePort {
     payloadSha256: string;
   }): Promise<boolean>;
   saveLedgerJournal(journal: AtomicLedgerJournal): Promise<void>;
+  getLedgerBalanceByAccount(accountCode: string, asset: string): Promise<bigint>;
   close(): Promise<void>;
 }
 
@@ -76,6 +78,41 @@ export class PostgresOnRampRepository implements OnRampPersistencePort {
         order.updatedAt,
       ]
     );
+  }
+
+  public async findOrderById(orderId: string): Promise<OnRampOrder | null> {
+    const res = await this.pool.query(
+      `SELECT id, idempotency_key, user_id, kyc_check_id, rail, status,
+              fiat_amount_minor, fiat_fee_minor, fiat_currency, onxc_amount_nano,
+              destination_address, provider_ref, sepa_reference, quote_expires_at,
+              created_at, updated_at
+       FROM onramp_orders
+       WHERE id = $1`,
+      [orderId]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+
+    const fiatAmountMinor = BigInt(row.fiat_amount_minor);
+    const fiatFeeMinor = BigInt(row.fiat_fee_minor);
+    return {
+      id: row.id,
+      idempotencyKey: row.idempotency_key,
+      userId: row.user_id,
+      kycCheckId: row.kyc_check_id,
+      rail: row.rail,
+      status: row.status,
+      fiatAmountMinor,
+      fiatFeeMinor,
+      fiatNetMinor: fiatAmountMinor - fiatFeeMinor,
+      fiatCurrency: String(row.fiat_currency).trim(),
+      onxcAmountNano: BigInt(row.onxc_amount_nano),
+      destinationAddress: row.destination_address,
+      ...(row.provider_ref ? { providerRef: row.provider_ref } : {}),
+      quoteExpiresAt: new Date(row.quote_expires_at).toISOString(),
+      createdAt: new Date(row.created_at).toISOString(),
+      updatedAt: new Date(row.updated_at).toISOString(),
+    };
   }
 
   public async updateOrderStatus(order: OnRampOrder): Promise<void> {
@@ -141,6 +178,19 @@ export class PostgresOnRampRepository implements OnRampPersistencePort {
     } finally {
       client?.release();
     }
+  }
+
+  public async getLedgerBalanceByAccount(accountCode: string, asset: string): Promise<bigint> {
+    const res = await this.pool.query(
+      `SELECT COALESCE(
+         SUM(CASE WHEN direction = 'DEBIT' THEN amount_atomic ELSE -amount_atomic END),
+         0
+       ) AS net_balance
+       FROM ledger_postings
+       WHERE account_code = $1 AND asset = $2`,
+      [accountCode, asset.toUpperCase()]
+    );
+    return BigInt(String(res.rows[0]?.net_balance ?? '0'));
   }
 
   public async close(): Promise<void> {

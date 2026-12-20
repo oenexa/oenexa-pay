@@ -17,17 +17,21 @@ import {
   ComplianceUnavailableError,
   type KycProfileProvider,
 } from './compliance/ComplianceGate.js';
-import { DoubleEntryLedger } from './ledger/DoubleEntryLedger.js';
+import { HttpKycProfileProvider } from './compliance/HttpKycProfileProvider.js';
+import { DoubleEntryLedger, LedgerAccounts } from './ledger/DoubleEntryLedger.js';
 import { SepaInstantService } from './rails/SepaInstantService.js';
 import {
   HttpOnxNodeRpcAdapter,
   TreasuryDeliveryWorker,
   type TreasurySigner,
 } from './treasury/TreasuryDeliveryWorker.js';
+import { HttpVaultTreasurySigner } from './treasury/HttpVaultTreasurySigner.js';
 import { OnRampService } from './service/OnRampService.js';
 import { PostgresOnRampRepository } from './db/PostgresOnRampRepository.js';
 
 export * from './db/PostgresOnRampRepository.js';
+export * from './compliance/HttpKycProfileProvider.js';
+export * from './treasury/HttpVaultTreasurySigner.js';
 
 export * from './domain/types.js';
 export * from './domain/events.js';
@@ -79,14 +83,32 @@ const failClosedSigner: TreasurySigner = {
   },
 };
 
+const activeKycProvider: KycProfileProvider = process.env.KYC_SERVICE_URL
+  ? new HttpKycProfileProvider({
+      baseUrl: process.env.KYC_SERVICE_URL,
+      apiToken: process.env.KYC_SERVICE_TOKEN,
+    })
+  : defaultKycProvider;
+
+const activeSigner: TreasurySigner =
+  process.env.VAULT_SIGNER_URL && process.env.VAULT_SIGNER_TOKEN && process.env.ONX_TREASURY_ADDRESS
+    ? new HttpVaultTreasurySigner({
+        signerUrl: process.env.VAULT_SIGNER_URL,
+        treasuryAddress: process.env.ONX_TREASURY_ADDRESS,
+        authToken: process.env.VAULT_SIGNER_TOKEN,
+      })
+    : failClosedSigner;
+
+export const onxNodeRpc = new HttpOnxNodeRpcAdapter();
+
 export const onRamp = new OnRampService({
   ledger: onRampLedger,
-  complianceGate: new ComplianceGate(defaultKycProvider),
+  complianceGate: new ComplianceGate(activeKycProvider),
   cardAdapter: new StripeCardAdapter(),
   sepaService: new SepaInstantService(),
   treasuryWorker: new TreasuryDeliveryWorker({
-    signer: failClosedSigner,
-    rpc: new HttpOnxNodeRpcAdapter(),
+    signer: activeSigner,
+    rpc: onxNodeRpc,
   }),
   persistence: onRampPersistence,
 });
@@ -167,9 +189,56 @@ export const server = http.createServer(async (req, res) => {
       return res.end(serializeBigIntJson({ success: true, data: order }));
     }
 
+    if (url === '/api/v1/onramp/reconciliation' && method === 'GET') {
+      const treasuryAddress = activeSigner.getTreasuryAddress();
+      const [sepaEurMinor, stripeEurMinor, feeEurMinor, ledgerOnxcNano, onChainBalanceNano] =
+        await Promise.all([
+          onRampPersistence
+            ? onRampPersistence.getLedgerBalanceByAccount(LedgerAccounts.FIAT_SEPA_CLEARING, 'EUR')
+            : Promise.resolve(onRampLedger.getAccountBalance(LedgerAccounts.FIAT_SEPA_CLEARING, 'EUR')),
+          onRampPersistence
+            ? onRampPersistence.getLedgerBalanceByAccount(LedgerAccounts.FIAT_STRIPE_RECEIVABLE, 'EUR')
+            : Promise.resolve(onRampLedger.getAccountBalance(LedgerAccounts.FIAT_STRIPE_RECEIVABLE, 'EUR')),
+          onRampPersistence
+            ? onRampPersistence.getLedgerBalanceByAccount(LedgerAccounts.ONRAMP_FEE_REVENUE, 'EUR')
+            : Promise.resolve(onRampLedger.getAccountBalance(LedgerAccounts.ONRAMP_FEE_REVENUE, 'EUR')),
+          onRampPersistence
+            ? onRampPersistence.getLedgerBalanceByAccount(LedgerAccounts.ONXC_HOT_TREASURY, 'ONXC')
+            : Promise.resolve(onRampLedger.getAccountBalance(LedgerAccounts.ONXC_HOT_TREASURY, 'ONXC')),
+          onxNodeRpc.getBalanceNano(treasuryAddress).catch(() => null),
+        ]);
+
+      res.writeHead(200);
+      return res.end(
+        serializeBigIntJson({
+          success: true,
+          data: {
+            database: onRampPersistence ? 'postgres' : 'memory',
+            kycProvider: process.env.KYC_SERVICE_URL ? 'http-kyc-service' : 'fail-closed-default',
+            vaultSignerConfigured: Boolean(
+              process.env.VAULT_SIGNER_URL && process.env.VAULT_SIGNER_TOKEN && process.env.ONX_TREASURY_ADDRESS
+            ),
+            stripeConfigured: Boolean(process.env.STRIPE_SECRET_KEY),
+            treasuryAutoDeliveryEnabled: process.env.TREASURY_AUTODELIVERY_ENABLED === 'true',
+            ledgerBalances: {
+              sepaClearingEurMinor: sepaEurMinor,
+              stripeReceivableEurMinor: stripeEurMinor,
+              feeRevenueEurMinor: feeEurMinor,
+              hotTreasuryOnxcNetNano: ledgerOnxcNano,
+            },
+            onChainTreasury: {
+              address: treasuryAddress,
+              balanceNanoOnxc: onChainBalanceNano,
+            },
+            checkedAt: new Date().toISOString(),
+          },
+        })
+      );
+    }
+
     if (url.startsWith('/api/v1/onramp/orders/') && method === 'GET') {
       const orderId = decodeURIComponent(url.replace('/api/v1/onramp/orders/', '').split('?')[0].trim());
-      const order = onRamp.getOrder(orderId);
+      const order = await onRamp.findOrderDurable(orderId);
       if (!order) {
         res.writeHead(404);
         return res.end(JSON.stringify({ success: false, code: 'NOT_FOUND', error: `Order '${orderId}' not found` }));

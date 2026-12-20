@@ -624,6 +624,18 @@ export class OnRampService {
     return this.ordersById.get(orderId);
   }
 
+  public async findOrderDurable(orderId: string): Promise<OnRampOrder | undefined> {
+    const cached = this.ordersById.get(orderId);
+    if (cached) return cached;
+    if (!this.persistence) return undefined;
+    const fromDb = await this.persistence.findOrderById(orderId);
+    if (fromDb) {
+      this.ordersById.set(fromDb.id, fromDb);
+      return fromDb;
+    }
+    return undefined;
+  }
+
   public getOutbox(): CloudEvent<any>[] {
     return [...this.outbox];
   }
