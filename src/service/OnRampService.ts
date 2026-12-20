@@ -349,11 +349,15 @@ export class OnRampService {
       return existing;
     }
 
-    // Fail-closed KYC / AML / Sanctions & Velocity gate
+    // Fail-closed KYC / AML / Sanctions & Velocity gate (combining KYC + DB spend)
+    const recordedSpent = this.persistence
+      ? await this.persistence.getUserSpentMinor(validated.userId)
+      : undefined;
     const compliance = await this.complianceGate.evaluateOrder({
       userId: validated.userId,
       fiatAmountMinor: validated.fiatAmountMinor,
       destinationAddress: validated.destinationAddress,
+      recordedSpent,
     });
 
     const feeBps = validated.rail === 'CARD' ? this.cardFeeBps : this.sepaFeeBps;

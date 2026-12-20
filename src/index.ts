@@ -36,6 +36,7 @@ import { PostgresOnRampRepository } from './db/PostgresOnRampRepository.js';
 export * from './db/PostgresOnRampRepository.js';
 export * from './compliance/HttpKycProfileProvider.js';
 export * from './treasury/HttpVaultTreasurySigner.js';
+export * from './service/OutboxRelayWorker.js';
 
 export * from './domain/types.js';
 export * from './domain/events.js';

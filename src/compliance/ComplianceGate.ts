@@ -65,6 +65,7 @@ export class ComplianceGate {
     userId: string;
     fiatAmountMinor: bigint;
     destinationAddress: string;
+    recordedSpent?: { dailyMinor: bigint; monthlyMinor: bigint };
   }): Promise<ComplianceDecision> {
     let profile: UserComplianceProfile | null;
     let addrSanctioned: boolean;
@@ -106,15 +107,24 @@ export class ComplianceGate {
       );
     }
 
+    const effectiveDailySpent =
+      params.recordedSpent && params.recordedSpent.dailyMinor > profile.dailySpentMinor
+        ? params.recordedSpent.dailyMinor
+        : profile.dailySpentMinor;
+    const effectiveMonthlySpent =
+      params.recordedSpent && params.recordedSpent.monthlyMinor > profile.monthlySpentMinor
+        ? params.recordedSpent.monthlyMinor
+        : profile.monthlySpentMinor;
+
     const limits = DEFAULT_TIER_LIMITS[profile.tier];
-    if (profile.dailySpentMinor + params.fiatAmountMinor > limits.dailyMinor) {
+    if (effectiveDailySpent + params.fiatAmountMinor > limits.dailyMinor) {
       throw new ComplianceBlockedError(
         'DAILY_LIMIT_EXCEEDED',
         `Order exceeds ${profile.tier} daily on-ramp limit.`
       );
     }
 
-    if (profile.monthlySpentMinor + params.fiatAmountMinor > limits.monthlyMinor) {
+    if (effectiveMonthlySpent + params.fiatAmountMinor > limits.monthlyMinor) {
       throw new ComplianceBlockedError(
         'MONTHLY_LIMIT_EXCEEDED',
         `Order exceeds ${profile.tier} monthly on-ramp limit.`

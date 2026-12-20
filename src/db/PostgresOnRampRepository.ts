@@ -259,6 +259,32 @@ export class PostgresOnRampRepository implements OnRampPersistencePort {
     );
   }
 
+  public async fetchUnpublishedOutboxEvents(limit = 50): Promise<
+    Array<{ id: string; eventType: string; subject: string; payload: Record<string, unknown> }>
+  > {
+    const res = await this.pool.query(
+      `SELECT id, event_type, subject, payload
+       FROM outbox_events
+       WHERE published_at IS NULL
+       ORDER BY created_at ASC
+       LIMIT $1`,
+      [limit]
+    );
+    return res.rows.map((r: any) => ({
+      id: r.id,
+      eventType: r.event_type,
+      subject: r.subject,
+      payload: r.payload,
+    }));
+  }
+
+  public async markOutboxEventPublished(id: string): Promise<void> {
+    await this.pool.query(
+      `UPDATE outbox_events SET published_at = NOW() WHERE id = $1`,
+      [id]
+    );
+  }
+
   public async getLedgerBalanceByAccount(accountCode: string, asset: string): Promise<bigint> {
     const res = await this.pool.query(
       `SELECT COALESCE(
