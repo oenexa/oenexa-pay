@@ -32,7 +32,7 @@ jobs:
 
       - name: Validate Directory Standards
         run: |
-          for req in README.md ARCHITECTURE.md ROADMAP.md CHANGELOG.md CONTRIBUTING.md SECURITY.md OPERATIONS.md DEPLOYMENT.md RUNBOOK.md API.md EVENTS.md CODEOWNERS; do
+          for req in README.md CODEOWNERS docs/ARCHITECTURE.md docs/ROADMAP.md docs/CHANGELOG.md docs/CONTRIBUTING.md docs/SECURITY.md docs/OPERATIONS.md docs/DEPLOYMENT.md docs/RUNBOOK.md docs/API.md docs/EVENTS.md; do
             if [ ! -f "$req" ]; then
               echo "Error: Mandatory file $req is missing!"
               exit 1

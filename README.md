@@ -14,3 +14,11 @@ This repository authoritatively owns the **Payment & Merchant Settlement Domain*
 1. **ONXC_NATIVE**: Direct sovereign Layer 1 blockchain settlement.
 2. **SEPA_INSTANT**: Real-time European EUR payments via ISO 20022 `pacs.008` format.
 3. **CARD**: PCI-DSS tokenized card processing.
+
+## Documentation
+- [Documentation Index](docs/README.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [API Specification](docs/API.md)
+- [Changelog](docs/CHANGELOG.md)
+- [Security](docs/SECURITY.md)
+- [Roadmap](docs/ROADMAP.md)
