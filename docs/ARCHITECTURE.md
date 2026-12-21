@@ -20,3 +20,10 @@ flowchart LR
     Service -->|"Read/Write"| DB[("Private Datastore")]
     Service -->|"CloudEvents"| Kafka["Kafka / NATS Event Bus"]
 ```
+
+## Operations, Security & Contributing Baseline
+
+- **Health & Metrics:** `GET /api/health/live`, `GET /api/health/ready`, `GET /metrics` (SLOs: 99.99% uptime, P95 < 50ms, <= 0.01% 5xx).
+- **Deployment:** Declarative GitOps reconciliation via ArgoCD (`deploy/base/` and overlays) with signed images and health verification.
+- **Security:** mTLS internal transport, TLS 1.3 + AES-256-GCM at rest, dynamic Vault secrets, and confidential reporting to `security@oenexa.com`.
+- **Workflow:** Branch as `feat/<ticket>-<slug>` or `fix/<ticket>-<slug>` with Conventional Commits; run repository test suites and PR checks before merge.
