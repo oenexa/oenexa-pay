@@ -14,6 +14,7 @@ export interface OnRampPersistencePort {
   findOrderByIdempotencyKey(idempotencyKey: string): Promise<OnRampOrder | null>;
   findOrderByProviderRef(providerRef: string): Promise<OnRampOrder | null>;
   findOrderBySepaRef(sepaReference: string): Promise<OnRampOrder | null>;
+  listOrders?(filters?: { userId?: string; limit?: number }): Promise<OnRampOrder[]>;
   updateOrderStatus(order: OnRampOrder): Promise<void>;
   recordWebhookIfNew(params: {
     id: string;
@@ -180,6 +181,20 @@ export class PostgresOnRampRepository implements OnRampPersistencePort {
       [sepaReference.trim().toUpperCase()]
     );
     return res.rows[0] ? mapRowToOrder(res.rows[0]) : null;
+  }
+
+  public async listOrders(filters?: { userId?: string; limit?: number }): Promise<OnRampOrder[]> {
+    const limit = Math.min(Math.max(1, filters?.limit ?? 50), 100);
+    const res = filters?.userId
+      ? await this.pool.query(
+          `SELECT ${ORDER_SELECT_COLUMNS} FROM onramp_orders WHERE user_id = $1 ORDER BY created_at DESC LIMIT $2`,
+          [filters.userId, limit]
+        )
+      : await this.pool.query(
+          `SELECT ${ORDER_SELECT_COLUMNS} FROM onramp_orders ORDER BY created_at DESC LIMIT $1`,
+          [limit]
+        );
+    return res.rows.map(mapRowToOrder);
   }
 
   public async updateOrderStatus(order: OnRampOrder): Promise<void> {

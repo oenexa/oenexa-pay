@@ -814,6 +814,33 @@ export class OnRampService {
     return undefined;
   }
 
+  public async listOrders(filters?: {
+    userId?: string;
+    status?: OnRampOrderStatus;
+    limit?: number;
+  }): Promise<OnRampOrder[]> {
+    const limit = Math.min(Math.max(1, filters?.limit ?? 50), 100);
+    const merged = new Map<string, OnRampOrder>();
+    if (this.persistence?.listOrders) {
+      const dbOrders = await this.persistence.listOrders({ userId: filters?.userId, limit });
+      for (const ord of dbOrders) {
+        merged.set(ord.id, ord);
+      }
+    }
+    for (const ord of this.ordersById.values()) {
+      merged.set(ord.id, ord);
+    }
+    let items = Array.from(merged.values());
+    if (filters?.userId) {
+      items = items.filter((o) => o.userId === filters.userId);
+    }
+    if (filters?.status) {
+      items = items.filter((o) => o.status === filters.status);
+    }
+    items.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return items.slice(0, limit);
+  }
+
   public async reconcileCamt053Statement(camt053Xml: string): Promise<{
     statement: ReturnType<SepaInstantService['reconcileBankStatement']>;
     ledgerSepaClearingMinor: bigint;

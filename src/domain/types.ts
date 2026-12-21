@@ -37,7 +37,22 @@ export interface SettlementRecord {
   netAmount: string;
   currency: string;
   txReference: string;
+  blockHeight?: number;
+  confirmations?: number;
+  verifiedOnChain?: boolean;
+  ledgerJournalId?: string;
   settledAt: string;
+}
+
+export interface OnChainPaymentInstructions {
+  intentId: string;
+  rail: 'ONXC_NATIVE';
+  currency: string;
+  amount: string;
+  amountNanoOnxc: string;
+  recipientAddress: string;
+  memoUtf8: string;
+  paymentUri: string;
 }
 
 export interface RefundRecord {

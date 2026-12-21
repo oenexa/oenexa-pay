@@ -1,58 +1,82 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "OENEXA Tri-Rail Payment Gateway API",
-    "version": "1.0.0",
-    "description": "Orchestrates Crypto, Card/Stripe, and Bank/SEPA-SWIFT payments."
+    "title": "OENEXA Tri-Rail Payment Gateway & ONXC Fiat On-Ramp API",
+    "version": "1.1.0",
+    "description": "Orchestrates ONXC Layer-1 Native, Stripe Card, and ISO 20022 SEPA Instant payments with double-entry ledger accounting and live oenexa-node verification."
   },
   "servers": [
     {
-      "url": "https://app.oenexa.com/api/pay",
-      "description": "Payment Gateway API Route"
+      "url": "http://localhost:8086",
+      "description": "Local Standalone Service"
+    },
+    {
+      "url": "https://app.oenexa.com",
+      "description": "Production Gateway"
     }
   ],
   "paths": {
-    "/v1/intents": {
+    "/health": {
+      "get": { "summary": "Service Health Check", "responses": { "200": { "description": "Healthy" } } }
+    },
+    "/api/v1/pay/node-status": {
+      "get": { "summary": "Live oenexa-node L1 Connectivity & Chain Status", "responses": { "200": { "description": "Node telemetry" } } }
+    },
+    "/api/v1/pay/config/currencies": {
+      "get": { "summary": "List ISO 4217 Supported Fiat Currencies & Rails", "responses": { "200": { "description": "Currency catalog" } } }
+    },
+    "/api/v1/pay/intents": {
+      "get": { "summary": "List Merchant Payment Intents", "responses": { "200": { "description": "Intent list" } } },
       "post": {
-        "summary": "Create Payment Intent",
-        "operationId": "createIntent",
+        "summary": "Create Tri-Rail Payment Intent",
         "requestBody": {
           "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/PaymentIntentRequest"
-              }
-            }
-          }
+          "content": { "application/json": { "schema": { "$ref": "#/components/schemas/PaymentIntentRequest" } } }
         },
-        "responses": {
-          "201": {
-            "description": "Payment Intent Created",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/PaymentIntentResponse"
-                }
-              }
-            }
-          }
-        }
+        "responses": { "201": { "description": "Payment Intent Created" } }
       }
     },
-    "/v1/intents/{intentId}/settle": {
-      "post": {
-        "summary": "Settle Payment Intent",
-        "operationId": "settleIntent",
-        "parameters": [
-          { "name": "intentId", "in": "path", "required": true, "schema": { "type": "string" } }
-        ],
-        "responses": {
-          "200": {
-            "description": "Payment Settled"
-          }
-        }
-      }
+    "/api/v1/pay/intents/{intentId}/instructions": {
+      "get": { "summary": "Get On-Chain ONXC Payment Instructions & URI", "responses": { "200": { "description": "On-chain payment instructions" } } }
+    },
+    "/api/v1/pay/intents/{intentId}/verify-onchain": {
+      "post": { "summary": "Verify Finalized ONXC L1 Transaction via oenexa-node and Settle Intent", "responses": { "200": { "description": "Verified & Settled" }, "422": { "description": "Verification Failed" } } }
+    },
+    "/api/v1/pay/intents/{intentId}/confirm": {
+      "post": { "summary": "Confirm & Settle Payment Intent", "responses": { "200": { "description": "Payment Settled" } } }
+    },
+    "/api/v1/pay/settlements": {
+      "get": { "summary": "List Merchant Settlement Records", "responses": { "200": { "description": "Settlement list" } } }
+    },
+    "/api/v1/pay/refunds": {
+      "post": { "summary": "Issue Full or Partial Refund", "responses": { "200": { "description": "Refund Issued" } } }
+    },
+    "/api/v1/onramp/quote": {
+      "get": { "summary": "Compute Exact Minor-Unit Fiat-to-ONXC On-Ramp Quote", "responses": { "200": { "description": "Quote" } } }
+    },
+    "/api/v1/onramp/orders": {
+      "get": { "summary": "List ONXC Fiat On-Ramp Orders", "responses": { "200": { "description": "Order list" } } },
+      "post": { "summary": "Create ONXC Fiat On-Ramp Order (CARD / SEPA_INSTANT)", "responses": { "201": { "description": "Order Created" } } }
+    },
+    "/api/v1/onramp/orders/{orderId}": {
+      "get": { "summary": "Get On-Ramp Order Status & Treasury Delivery Details", "responses": { "200": { "description": "Order details" } } }
+    },
+    "/api/v1/onramp/orders/{orderId}/sepa": {
+      "get": { "summary": "Get SEPA Instant Instructions & EPC069-12 QR Payload", "responses": { "200": { "description": "SEPA instructions" } } }
+    },
+    "/api/v1/onramp/reconciliation": {
+      "get": { "summary": "Double-Entry Ledger vs Live On-Chain Hot Treasury Reconciliation", "responses": { "200": { "description": "Reconciliation report" } } }
+    },
+    "/api/v1/onramp/reconciliation/camt053": {
+      "post": { "summary": "Reconcile ISO 20022 camt.053 Bank Statement XML", "responses": { "200": { "description": "Reconciliation summary" } } }
+    },
+    "/api/v1/onramp/admin/fees": {
+      "get": { "summary": "Inspect Effective Fee Schedule & Audit Log (Admin)", "responses": { "200": { "description": "Fee schedule" } } },
+      "put": { "summary": "Apply Manual Fee Override (Admin)", "responses": { "200": { "description": "Updated schedule" } } },
+      "delete": { "summary": "Reset Manual Fee Override (Admin)", "responses": { "200": { "description": "Reset schedule" } } }
+    },
+    "/api/v1/onramp/admin/sepa/settle": {
+      "post": { "summary": "Settle Verified Inbound SEPA Transfer (Admin)", "responses": { "200": { "description": "Settled" } } }
     }
   },
   "components": {
@@ -63,21 +87,12 @@
           "merchantId": { "type": "string" },
           "amount": { "type": "string" },
           "currency": { "type": "string" },
-          "rail": { "type": "string", "enum": ["ONXC_NATIVE", "CARD_STRIPE", "BANK_SWIFT_SEPA"] },
-          "idempotencyKey": { "type": "string" }
+          "rail": { "type": "string", "enum": ["ONXC_NATIVE", "SEPA_INSTANT", "CARD"] },
+          "idempotencyKey": { "type": "string" },
+          "payoutAddress": { "type": "string" },
+          "sepaIban": { "type": "string" }
         },
         "required": ["merchantId", "amount", "currency", "rail", "idempotencyKey"]
-      },
-      "PaymentIntentResponse": {
-        "type": "object",
-        "properties": {
-          "id": { "type": "string" },
-          "status": { "type": "string", "enum": ["PENDING", "PROCESSING", "SETTLED", "FAILED"] },
-          "amount": { "type": "string" },
-          "currency": { "type": "string" },
-          "rail": { "type": "string" }
-        },
-        "required": ["id", "status", "amount", "currency", "rail"]
       }
     }
   }

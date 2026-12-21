@@ -31,11 +31,64 @@ export interface TreasurySigner {
   }): Promise<string>; // returns 0x-prefixed signed raw tx hex
 }
 
+export interface OnxPaymentVerificationRequest {
+  txHash: string;
+  expectedTo: string;
+  minAmountNano: bigint;
+  expectedMemoUtf8?: string;
+  expectedMemoHex?: string;
+  minConfirmations?: number;
+}
+
+export interface OnxPaymentVerificationResult {
+  verified: boolean;
+  finalized: boolean;
+  status: string;
+  reason?: string;
+  txHash: string;
+  from?: string;
+  to?: string;
+  amountNanoOnxc?: bigint;
+  blockHeight?: number;
+  blockHash?: string;
+  confirmations: number;
+  memoHex?: string;
+  memoUtf8?: string;
+  timestamp?: number;
+}
+
+export interface OnxAddressTxSummary {
+  hash: string;
+  direction: 'INBOUND' | 'OUTBOUND' | 'SELF';
+  status: string;
+  from: string;
+  to: string;
+  amountNanoOnxc: bigint;
+  blockHeight: number;
+  confirmations: number;
+  timestamp: number;
+  memoUtf8?: string;
+}
+
+export interface OnxChainInfoSummary {
+  chainId: number;
+  height: number;
+  tipHash: string;
+  peerCount: number;
+  mempoolLen: number;
+  baseFee: number;
+  ticker: string;
+  version: string;
+}
+
 export interface OnxNodeRpcAdapter {
   getTransactionCount(address: string): Promise<number>;
   getBalanceNano(address: string): Promise<bigint>;
   sendRawTransaction(rawTxHex: string): Promise<string>;
   getTransactionReceipt(txHash: string): Promise<{ status: string; blockNumber: number } | null>;
+  verifyPayment?(req: OnxPaymentVerificationRequest): Promise<OnxPaymentVerificationResult>;
+  getAddressTransactions?(address: string, limit?: number): Promise<OnxAddressTxSummary[]>;
+  getChainInfo?(): Promise<OnxChainInfoSummary>;
 }
 
 /**
@@ -43,16 +96,29 @@ export interface OnxNodeRpcAdapter {
  */
 export class HttpOnxNodeRpcAdapter implements OnxNodeRpcAdapter {
   private readonly rpcUrl: string;
+  private readonly authToken: string;
   private rpcId = 0;
 
-  constructor(rpcUrl = process.env.ONX_NODE_RPC_URL || 'http://oenexa-node:8545') {
+  constructor(
+    rpcUrl = process.env.ONX_NODE_RPC_URL || 'http://oenexa-node:8545',
+    authToken = process.env.ONX_NODE_RPC_TOKEN || ''
+  ) {
     this.rpcUrl = rpcUrl;
+    this.authToken = authToken.trim();
+  }
+
+  public getRpcUrl(): string {
+    return this.rpcUrl;
   }
 
   private async call<T>(method: string, params: unknown[]): Promise<T> {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.authToken) {
+      headers.Authorization = `Bearer ${this.authToken}`;
+    }
     const res = await fetch(this.rpcUrl, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({ jsonrpc: '2.0', method, params, id: ++this.rpcId }),
     });
     if (!res.ok) {
@@ -96,6 +162,66 @@ export class HttpOnxNodeRpcAdapter implements OnxNodeRpcAdapter {
         ? Number.parseInt(res.blockNumber, 16)
         : Number(res.blockNumber ?? 0);
     return { status: String(res.status ?? '0x0'), blockNumber: blockNum };
+  }
+
+  public async verifyPayment(req: OnxPaymentVerificationRequest): Promise<OnxPaymentVerificationResult> {
+    const payload: Record<string, unknown> = {
+      tx_hash: req.txHash,
+      expected_to: req.expectedTo,
+      min_amount_nano: req.minAmountNano.toString(),
+      min_confirmations: req.minConfirmations ?? 1,
+    };
+    if (req.expectedMemoUtf8) payload.expected_memo_utf8 = req.expectedMemoUtf8;
+    if (req.expectedMemoHex) payload.expected_memo_hex = req.expectedMemoHex;
+
+    const res = await this.call<any>('onxc_verifyPayment', [payload]);
+    return {
+      verified: Boolean(res?.verified),
+      finalized: Boolean(res?.finalized),
+      status: String(res?.status ?? 'UNKNOWN'),
+      ...(res?.reason ? { reason: String(res.reason) } : {}),
+      txHash: String(res?.tx_hash ?? req.txHash),
+      ...(res?.from ? { from: String(res.from) } : {}),
+      ...(res?.to ? { to: String(res.to) } : {}),
+      ...(res?.amount_nano_onxc !== undefined ? { amountNanoOnxc: BigInt(String(res.amount_nano_onxc)) } : {}),
+      ...(res?.block_height !== undefined ? { blockHeight: Number(res.block_height) } : {}),
+      ...(res?.block_hash ? { blockHash: String(res.block_hash) } : {}),
+      confirmations: Number(res?.confirmations ?? 0),
+      ...(res?.memo_hex ? { memoHex: String(res.memo_hex) } : {}),
+      ...(res?.memo_utf8 ? { memoUtf8: String(res.memo_utf8) } : {}),
+      ...(res?.timestamp !== undefined ? { timestamp: Number(res.timestamp) } : {}),
+    };
+  }
+
+  public async getAddressTransactions(address: string, limit = 25): Promise<OnxAddressTxSummary[]> {
+    const res = await this.call<any[]>('onxc_getAddressTransactions', [address, limit]);
+    if (!Array.isArray(res)) return [];
+    return res.map((item) => ({
+      hash: String(item.hash ?? ''),
+      direction: (item.direction === 'OUTBOUND' || item.direction === 'SELF' ? item.direction : 'INBOUND'),
+      status: String(item.status ?? 'CONFIRMED'),
+      from: String(item.from ?? ''),
+      to: String(item.to ?? ''),
+      amountNanoOnxc: BigInt(String(item.amount_nano_onxc ?? '0')),
+      blockHeight: Number(item.block_height ?? 0),
+      confirmations: Number(item.confirmations ?? 0),
+      timestamp: Number(item.timestamp ?? 0),
+      ...(item.memo_utf8 ? { memoUtf8: String(item.memo_utf8) } : {}),
+    }));
+  }
+
+  public async getChainInfo(): Promise<OnxChainInfoSummary> {
+    const res = await this.call<any>('onxc_chainInfo', []);
+    return {
+      chainId: Number(res?.chain_id ?? 1),
+      height: Number(res?.height ?? 0),
+      tipHash: String(res?.tip_hash ?? ''),
+      peerCount: Number(res?.peer_count ?? 0),
+      mempoolLen: Number(res?.mempool_len ?? 0),
+      baseFee: Number(res?.base_fee ?? 0),
+      ticker: String(res?.ticker ?? 'ONXC'),
+      version: String(res?.version ?? 'unknown'),
+    };
   }
 }
 

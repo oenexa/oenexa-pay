@@ -7,8 +7,8 @@ import {
   type PaymentRefundedPayload,
 } from '../domain/events.js';
 import type {
+  OnChainPaymentInstructions,
   PaymentIntent,
-  PaymentRail,
   RefundRecord,
   SettlementRecord,
 } from '../domain/types.js';
@@ -20,23 +20,44 @@ import {
   type CreateIntentInput,
   type RefundPaymentInput,
 } from '../validation/paymentValidator.js';
+import { DoubleEntryLedger, LedgerAccounts, type AtomicLedgerPosting } from '../ledger/DoubleEntryLedger.js';
+import { calculateBpsFee, formatScaledDecimal, parseScaledDecimal } from '../ledger/exactDecimal.js';
+import type { OnxNodeRpcAdapter, OnxPaymentVerificationResult } from '../treasury/TreasuryDeliveryWorker.js';
+import {
+  buildOnChainPaymentInstructions,
+  OnChainVerificationError,
+  verifyOnChainIntentPayment,
+} from './onChainPaymentVerifier.js';
+
+export { OnChainVerificationError };
+
+const AMOUNT_DECIMALS = 4;
+const ONXC_FEE_BPS = 10n; // 0.10%
+const FIAT_CARD_FEE_BPS = 150n; // 1.50%
+
+function assetAccountForRail(rail: PaymentIntent['rail']) {
+  if (rail === 'ONXC_NATIVE') return LedgerAccounts.ONXC_HOT_TREASURY;
+  if (rail === 'CARD') return LedgerAccounts.FIAT_STRIPE_RECEIVABLE;
+  return LedgerAccounts.FIAT_SEPA_CLEARING;
+}
 
 export class PaymentService {
   private intents = new Map<string, PaymentIntent>();
-  private idempotencyIndex = new Map<string, string>(); // idempotencyKey -> intentId
-  private settlements = new Map<string, SettlementRecord>(); // settlementId -> SettlementRecord
-  private settlementsByIntent = new Map<string, SettlementRecord>(); // intentId -> SettlementRecord
-  private refunds = new Map<string, RefundRecord>(); // refundId -> RefundRecord
-  private refundsByIntent = new Map<string, RefundRecord[]>(); // intentId -> RefundRecord[]
+  private idempotencyIndex = new Map<string, string>();
+  private settlements = new Map<string, SettlementRecord>();
+  private settlementsByIntent = new Map<string, SettlementRecord>();
+  private refunds = new Map<string, RefundRecord>();
+  private refundsByIntent = new Map<string, RefundRecord[]>();
   private outbox: CloudEvent<any>[] = [];
+  private readonly ledger: DoubleEntryLedger;
 
-  /**
-   * Creates a payment intent with strict schema validation and idempotency verification
-   */
+  constructor(ledger?: DoubleEntryLedger) {
+    this.ledger = ledger ?? new DoubleEntryLedger();
+  }
+
   public createIntent(params: CreateIntentInput): { intent: PaymentIntent; event: CloudEvent<any> } {
     const validated = validateCreateIntentInput(params);
 
-    // Check idempotency cache & enforce payload fingerprint parity (fail-closed 409 on mismatch)
     const existingId = this.idempotencyIndex.get(validated.idempotencyKey);
     if (existingId) {
       const existing = this.intents.get(existingId);
@@ -95,47 +116,107 @@ export class PaymentService {
     return { intent, event };
   }
 
-  /**
-   * Settles a payment intent across its designated settlement rail
-   */
+  public getOnChainPaymentInstructions(intentId: string): OnChainPaymentInstructions {
+    const { intentId: validatedId } = validateSettlePaymentInput({ intentId });
+    const intent = this.intents.get(validatedId);
+    if (!intent) {
+      throw new Error(`Payment intent '${validatedId}' not found.`);
+    }
+    return buildOnChainPaymentInstructions(intent);
+  }
+
+  public async verifyAndSettleOnChain(
+    params: { intentId: string; txHash: string; minConfirmations?: number; requireMemo?: boolean },
+    rpc: OnxNodeRpcAdapter
+  ): Promise<{ settlement: SettlementRecord; event: CloudEvent<any>; verification: OnxPaymentVerificationResult }> {
+    const { intentId } = validateSettlePaymentInput({ intentId: params.intentId });
+    const intent = this.intents.get(intentId);
+    if (!intent) {
+      throw new Error(`Payment intent '${intentId}' not found.`);
+    }
+    const verification = await verifyOnChainIntentPayment(intent, params, rpc);
+    const settled = this.finalizeSettlement(intent, {
+      txReference: verification.txHash,
+      blockHeight: verification.blockHeight,
+      confirmations: verification.confirmations,
+      verifiedOnChain: true,
+    });
+    return { ...settled, verification };
+  }
+
   public settlePayment(intentId: string): { settlement: SettlementRecord; event: CloudEvent<any> } {
     const { intentId: validatedIntentId } = validateSettlePaymentInput({ intentId });
     const intent = this.intents.get(validatedIntentId);
     if (!intent) {
       throw new Error(`Payment intent '${validatedIntentId}' not found.`);
     }
-
     if (intent.status === 'SETTLED') {
       throw new Error(`Payment intent '${validatedIntentId}' is already settled.`);
     }
-
     if (intent.status === 'REFUNDED') {
       throw new Error(`Payment intent '${validatedIntentId}' cannot be settled because it has been refunded.`);
     }
-
-    intent.status = 'SETTLED';
-    intent.settledAt = new Date().toISOString();
-
-    const gross = parseFloat(intent.amount);
-    const feeRate = intent.rail === 'ONXC_NATIVE' ? 0.001 : 0.015; // 0.1% for ONXC vs 1.5% for fiat/card
-    const fee = gross * feeRate;
-    const net = gross - fee;
 
     const txRef =
       intent.rail === 'ONXC_NATIVE'
         ? `0x${crypto.randomBytes(32).toString('hex')}`
         : `SEPA-INST-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
 
+    return this.finalizeSettlement(intent, { txReference: txRef, verifiedOnChain: false });
+  }
+
+  private finalizeSettlement(
+    intent: PaymentIntent,
+    meta: { txReference: string; blockHeight?: number; confirmations?: number; verifiedOnChain: boolean }
+  ): { settlement: SettlementRecord; event: CloudEvent<any> } {
+    intent.status = 'SETTLED';
+    intent.settledAt = new Date().toISOString();
+
+    const grossScaled = parseScaledDecimal(intent.amount, AMOUNT_DECIMALS);
+    const feeBps = intent.rail === 'ONXC_NATIVE' ? ONXC_FEE_BPS : FIAT_CARD_FEE_BPS;
+    const feeScaled = calculateBpsFee(grossScaled, feeBps);
+    const netScaled = grossScaled - feeScaled;
+
+    const postings: AtomicLedgerPosting[] = [
+      { accountCode: assetAccountForRail(intent.rail), asset: intent.currency, direction: 'DEBIT', amountAtomic: grossScaled },
+      {
+        accountCode: LedgerAccounts.BUYER_FIAT_LIABILITY,
+        ownerId: intent.merchantId,
+        asset: intent.currency,
+        direction: 'CREDIT',
+        amountAtomic: netScaled,
+      },
+    ];
+    if (feeScaled > 0n) {
+      postings.push({
+        accountCode: LedgerAccounts.ONRAMP_FEE_REVENUE,
+        asset: intent.currency,
+        direction: 'CREDIT',
+        amountAtomic: feeScaled,
+      });
+    }
+
+    const journal = this.ledger.postJournal({
+      orderId: intent.id,
+      journalType: 'MERCHANT_PAYMENT_SETTLEMENT',
+      idempotencyKey: `jrnl:pay:settle:${intent.id}`,
+      postings,
+    });
+
     const settlement: SettlementRecord = {
       id: `stl_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       intentId: intent.id,
       merchantId: intent.merchantId,
       rail: intent.rail,
-      grossAmount: gross.toFixed(4),
-      feeAmount: fee.toFixed(4),
-      netAmount: net.toFixed(4),
+      grossAmount: formatScaledDecimal(grossScaled, AMOUNT_DECIMALS),
+      feeAmount: formatScaledDecimal(feeScaled, AMOUNT_DECIMALS),
+      netAmount: formatScaledDecimal(netScaled, AMOUNT_DECIMALS),
       currency: intent.currency,
-      txReference: txRef,
+      txReference: meta.txReference,
+      ...(meta.blockHeight !== undefined ? { blockHeight: meta.blockHeight } : {}),
+      ...(meta.confirmations !== undefined ? { confirmations: meta.confirmations } : {}),
+      verifiedOnChain: meta.verifiedOnChain,
+      ledgerJournalId: journal.id,
       settledAt: intent.settledAt,
     };
 
@@ -162,40 +243,37 @@ export class PaymentService {
     return { settlement, event };
   }
 
-  /**
-   * Processes a full or partial refund for a settled payment intent
-   */
   public refundPayment(params: RefundPaymentInput): { refund: RefundRecord; event: CloudEvent<any> } {
     const validated = validateRefundPaymentInput(params);
     const intent = this.intents.get(validated.intentId);
     if (!intent) {
       throw new Error(`Payment intent '${validated.intentId}' not found.`);
     }
-
     if (intent.status === 'REFUNDED') {
       throw new Error(`Requested refund exceeds remaining balance of 0.0000 ${intent.currency} (already fully refunded).`);
     }
-
     if (intent.status !== 'SETTLED' && intent.status !== 'PARTIALLY_REFUNDED') {
       throw new Error(`Payment intent '${validated.intentId}' must be settled before refunding. Current status: ${intent.status}`);
     }
 
-    const currentRefunded = parseFloat(intent.refundedAmount || '0.0000');
-    const totalGross = parseFloat(intent.amount);
-    const refundAmt = validated.amount ? parseFloat(validated.amount) : totalGross - currentRefunded;
+    const currentRefunded = parseScaledDecimal(intent.refundedAmount || '0.0000', AMOUNT_DECIMALS);
+    const totalGross = parseScaledDecimal(intent.amount, AMOUNT_DECIMALS);
+    const remaining = totalGross - currentRefunded;
+    const refundScaled = validated.amount ? parseScaledDecimal(validated.amount, AMOUNT_DECIMALS) : remaining;
 
-    if (isNaN(refundAmt) || refundAmt <= 0) {
+    if (refundScaled <= 0n) {
       throw new Error('Refund amount must be a positive number.');
     }
-
-    if (currentRefunded + refundAmt > totalGross + 0.0001) {
-      throw new Error(`Requested refund of ${refundAmt.toFixed(4)} exceeds remaining balance of ${(totalGross - currentRefunded).toFixed(4)} ${intent.currency}`);
+    if (refundScaled > remaining) {
+      throw new Error(
+        `Requested refund of ${formatScaledDecimal(refundScaled, AMOUNT_DECIMALS)} exceeds remaining balance of ${formatScaledDecimal(remaining, AMOUNT_DECIMALS)} ${intent.currency}`
+      );
     }
 
-    const newRefundedTotal = currentRefunded + refundAmt;
-    intent.refundedAmount = newRefundedTotal.toFixed(4);
+    const newRefundedTotal = currentRefunded + refundScaled;
+    intent.refundedAmount = formatScaledDecimal(newRefundedTotal, AMOUNT_DECIMALS);
     intent.refundedAt = new Date().toISOString();
-    intent.status = Math.abs(newRefundedTotal - totalGross) < 0.0001 ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
+    intent.status = newRefundedTotal === totalGross ? 'REFUNDED' : 'PARTIALLY_REFUNDED';
 
     const txRef =
       intent.rail === 'ONXC_NATIVE'
@@ -206,13 +284,29 @@ export class PaymentService {
       id: `ref_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
       intentId: intent.id,
       merchantId: intent.merchantId,
-      amount: refundAmt.toFixed(4),
+      amount: formatScaledDecimal(refundScaled, AMOUNT_DECIMALS),
       currency: intent.currency,
       reason: validated.reason,
       rail: intent.rail,
       txReference: txRef,
       refundedAt: intent.refundedAt,
     };
+
+    this.ledger.postJournal({
+      orderId: intent.id,
+      journalType: 'MERCHANT_PAYMENT_REFUND',
+      idempotencyKey: `jrnl:pay:refund:${refund.id}`,
+      postings: [
+        {
+          accountCode: LedgerAccounts.BUYER_FIAT_LIABILITY,
+          ownerId: intent.merchantId,
+          asset: intent.currency,
+          direction: 'DEBIT',
+          amountAtomic: refundScaled,
+        },
+        { accountCode: assetAccountForRail(intent.rail), asset: intent.currency, direction: 'CREDIT', amountAtomic: refundScaled },
+      ],
+    });
 
     this.refunds.set(refund.id, refund);
     const existingList = this.refundsByIntent.get(intent.id) || [];
@@ -245,12 +339,26 @@ export class PaymentService {
     return this.intents.get(intentId);
   }
 
+  public listIntents(merchantId?: string): PaymentIntent[] {
+    const all = Array.from(this.intents.values()).sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return merchantId ? all.filter((i) => i.merchantId === merchantId) : all;
+  }
+
+  public listSettlements(merchantId?: string): SettlementRecord[] {
+    const all = Array.from(this.settlements.values()).sort((a, b) => b.settledAt.localeCompare(a.settledAt));
+    return merchantId ? all.filter((s) => s.merchantId === merchantId) : all;
+  }
+
   public getSettlementByIntent(intentId: string): SettlementRecord | undefined {
     return this.settlementsByIntent.get(intentId);
   }
 
   public getRefundsByIntent(intentId: string): RefundRecord[] {
     return [...(this.refundsByIntent.get(intentId) || [])];
+  }
+
+  public getLedger(): DoubleEntryLedger {
+    return this.ledger;
   }
 
   public getOutbox(): CloudEvent<any>[] {
