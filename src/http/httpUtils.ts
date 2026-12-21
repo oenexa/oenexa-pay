@@ -6,6 +6,7 @@ import { SepaWebhookVerificationError } from '../rails/SepaInstantService.js';
 import { ComplianceBlockedError, ComplianceUnavailableError } from '../compliance/ComplianceGate.js';
 import { RailDisabledError } from '../service/OnRampService.js';
 import { OnChainVerificationError } from '../service/PaymentService.js';
+import { QuantumAuthError } from '../auth/pqCryptoEngine.js';
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_WRITES = Number(process.env.PAY_RATE_LIMIT_MAX || 60);
@@ -32,8 +33,10 @@ export function applySecurityAndCorsHeaders(req: http.IncomingMessage, res: http
 
   if (configured.length === 0) {
     res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    if (origin) res.setHeader('Access-Control-Allow-Credentials', 'true');
   } else if (configured.includes('*') || (origin && configured.includes(origin))) {
     res.setHeader('Access-Control-Allow-Origin', origin || '*');
+    if (origin) res.setHeader('Access-Control-Allow-Credentials', 'true');
   }
   res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
@@ -151,7 +154,8 @@ export function sendErrorResponse(res: http.ServerResponse, err: any): void {
     err instanceof ComplianceBlockedError ||
     err instanceof ComplianceUnavailableError ||
     err instanceof RailDisabledError ||
-    err instanceof AdminAuthError
+    err instanceof AdminAuthError ||
+    err instanceof QuantumAuthError
   ) {
     return sendJson(res, err.statusCode, {
       success: false,

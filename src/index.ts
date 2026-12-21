@@ -33,6 +33,9 @@ import {
 } from './http/httpUtils.js';
 import { handleOnRampRoute } from './http/onrampRoutes.js';
 import { handlePaymentRoute } from './http/paymentRoutes.js';
+import { handleAuthRoute } from './http/authRoutes.js';
+import { QuantumAuthService } from './auth/QuantumAuthService.js';
+import { PostgresQuantumAuthRepository } from './auth/QuantumAuthRepository.js';
 
 export * from './db/PostgresOnRampRepository.js';
 export * from './compliance/HttpKycProfileProvider.js';
@@ -107,6 +110,12 @@ const activeSigner: TreasurySigner =
 
 export const onxNodeRpc = new HttpOnxNodeRpcAdapter();
 
+export const quantumAuth = new QuantumAuthService({
+  repository: process.env.DATABASE_URL
+    ? new PostgresQuantumAuthRepository(process.env.DATABASE_URL)
+    : undefined,
+});
+
 export const onRamp = new OnRampService({
   ledger: onRampLedger,
   complianceGate: new ComplianceGate(activeKycProvider),
@@ -143,7 +152,12 @@ export const server = http.createServer(async (req, res) => {
 
     if (
       method === 'POST' &&
-      (url === '/api/v1/onramp/orders' || url === '/api/pay/intent' || url === '/api/v1/pay/intents') &&
+      (url === '/api/v1/onramp/orders' ||
+        url === '/api/pay/intent' ||
+        url === '/api/v1/pay/intents' ||
+        url === '/api/v1/auth/register' ||
+        url === '/api/v1/auth/login' ||
+        url === '/api/v1/auth/pq/verify') &&
       !checkWriteRateLimit(req)
     ) {
       metricsCounters.rateLimitedTotal += 1;
@@ -180,6 +194,10 @@ export const server = http.createServer(async (req, res) => {
         onxNodeRpc,
       })
     ) {
+      return;
+    }
+
+    if (await handleAuthRoute(req, res, url, method, { quantumAuth })) {
       return;
     }
 
